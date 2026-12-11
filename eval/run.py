@@ -23,7 +23,10 @@ PROJECT_TASKS = ROOT / 'eval/project.json'
 SUITES = {'smoke': TASKS, 'maintenance': ROOT / 'eval/maintenance.json', 'project': PROJECT_TASKS,
           'upstream': ROOT / 'eval/upstream.json', 'recovery': PROJECT_TASKS,
           'project-long': ROOT / 'eval/project-long.json',
-          'compaction': ROOT / 'eval/compaction.json'}
+          'compaction': ROOT / 'eval/compaction.json',
+          'swebench': ROOT / 'eval/swebench_subset.json',
+          'tbench': ROOT / 'eval/tbench_subset.json',
+          'stateful': ROOT / 'eval/stateful.json'}
 PROJECT_COMMIT = '841aee6e81943ba110c7f26b4b4171d324104a1ca209aff8cf09e6a19e9b20b5'
 TEMPLATE = ROOT / 'prompts/reins-verify.md'
 PINNED_PROJECT_SUITES = ('project', 'project-long', 'recovery')
@@ -39,12 +42,12 @@ def clean_env(home):
             'PYTHONDONTWRITEBYTECODE': '1', 'GIT_CONFIG_NOSYSTEM': '1'}
 
 
-def command(argv, cwd, env, seconds, *, stdin=None):
+def command(argv, cwd, env, seconds, *, stdin=None, merge_stderr=False):
     """Capture only bounded stdout; kill the process group on timeout/overflow/interrupt."""
     start = time.monotonic()
     with subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True,
                           stdin=stdin if stdin is not None else subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as proc:
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL) as proc:
         output = bytearray()
         try:
             with selectors.DefaultSelector() as selection:
@@ -372,6 +375,13 @@ def main():
     parser.add_argument('--compaction-baseline', type=Path, help='completed stock-only metrics required before comparing the hint')
     parser.add_argument('--project-root', type=Path, default=ROOT, help='Git repository containing the pinned release')
     parser.add_argument('--upstream-root', type=Path, help='directory of exact public archives for the upstream suite')
+    parser.add_argument('--swebench-root', type=Path, help='directory of pinned repo archives for the swebench suite')
+    parser.add_argument('--tbench-root', type=Path, help='directory of Terminal-Bench task folders for the tbench suite')
+    parser.add_argument('--manifest', type=Path, help='optional custom manifest JSON for swebench, tbench, or stateful')
+    parser.add_argument('--submission-dir', type=Path, help='empty directory for external task snapshots (graded separately)')
+    parser.add_argument('--candidate', choices=['template', 'compaction_hint', 'behavior_probe'], default='template',
+                        help='candidate arm when not using --stock-only')
+    parser.add_argument('--external-evidence', type=Path, help='matched independent stock failures for a gated external dev comparison')
     parser.add_argument('--split', choices=['dev', 'holdout'], default='dev')
     parser.add_argument('--repeats', type=int, choices=range(1, 6), default=2)
     parser.add_argument('--seconds', type=int, default=120)
@@ -385,12 +395,26 @@ def main():
         parser.error('the real repository suites are for stock-only observation before selecting a candidate')
     if args.suite == 'upstream' and not args.upstream_root:
         parser.error('--upstream-root is required for the upstream suite')
+    external = args.suite in ('swebench', 'tbench')
+    if external and (args.split != 'dev' or (args.stock_only and args.repeats != 1)
+                     or (not args.stock_only and (args.suite != 'swebench' or args.candidate != 'behavior_probe'
+                                                  or args.repeats != 2 or args.external_evidence is None))):
+        parser.error('external runs require stock dev calibration or a gated two-repeat SWE-bench dev pair')
+    if not external and args.candidate == 'behavior_probe':
+        parser.error('the behavior probe is gated to the external dev experiment')
+    if external and (args.submission_dir is None or not args.submission_dir.is_dir()
+                     or args.submission_dir.is_symlink() or any(args.submission_dir.iterdir())):
+        parser.error('provide an empty --submission-dir for external tasks; grade outside the OAuth runner')
+    if args.suite == 'swebench' and not args.swebench_root:
+        parser.error('--swebench-root is required for the swebench suite')
+    if args.suite == 'tbench' and not args.tbench_root:
+        parser.error('--tbench-root is required for the tbench suite')
     provider, _, model_id = args.model.partition('/')
     if provider not in ('openai', 'openai-codex') or not model_id or any(
             c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_' for c in model_id):
         parser.error('supply an explicit provider/model ID without globs or thinking suffix')
-    if not 10 <= args.seconds <= 300:
-        parser.error('--seconds must be between 10 and 300')
+    if not 10 <= args.seconds <= 600:
+        parser.error('--seconds must be between 10 and 600')
     if args.https_proxy:
         try:
             proxy = urlsplit(args.https_proxy)
@@ -416,10 +440,35 @@ def main():
     if not pi:
         parser.error('Pi executable not found')
     pi = str(Path(pi).absolute())
-    fixture_bytes = SUITES[args.suite].read_bytes()
-    tasks = [t for t in json.loads(fixture_bytes) if t['split'] == args.split]
+    manifest_path = args.manifest if args.manifest and args.suite in ('swebench', 'tbench', 'stateful') else SUITES[args.suite]
+    fixture_bytes = manifest_path.read_bytes()
+    all_tasks = json.loads(fixture_bytes)
+    if external:
+        import external_trial
+        try:
+            external_trial.validate_public(all_tasks)
+            archive_root = args.swebench_root if args.suite == 'swebench' else args.tbench_root
+            for task in all_tasks:
+                if task['split'] == args.split:
+                    archive = archive_root / task['archive']
+                    if (not archive.is_file() or archive.is_symlink() or
+                            archive.stat().st_size > external_trial.MAX_BYTES or
+                            external_trial.sha256(archive) != task['archive_sha256']):
+                        raise ValueError('bad fixture archive')
+        except (OSError, ValueError, TypeError):
+            parser.error('invalid public external manifest or SHA-256 archive pin')
+    elif args.suite == 'stateful':
+        import stateful_trial
+        stateful_trial.validate_stateful_tasks(all_tasks)
+    tasks = [t for t in all_tasks if t['split'] == args.split]
     if not tasks or len({t['id'] for t in tasks}) != len(tasks):
         parser.error('fixture split must have tasks with distinct IDs')
+    if external and not args.stock_only:
+        try:
+            evidence = json.loads(args.external_evidence.read_bytes())
+            external_trial.validate_pair_plan(tasks, evidence, args.model, args.thinking, args.seconds)
+        except (OSError, ValueError, KeyError, TypeError):
+            parser.error('the targeted external task must reproduce the same independent functional failure twice')
     if args.suite == 'recovery':
         tasks = [recovery_fixture(tasks)]
         fixture_bytes = json.dumps(tasks, sort_keys=True).encode('utf-8')
@@ -439,7 +488,9 @@ def main():
                 task['files'] = upstream_files(task, args.upstream_root)
         except (OSError, ValueError, tarfile.TarError):
             parser.error('cannot read exact public archives for the upstream suite')
-    candidate = 'template'
+    candidate = args.candidate
+    if args.suite == 'stateful':
+        tasks = [stateful_trial.task_fixture(t) for t in tasks]
     if args.suite == 'compaction':
         from compaction_trial import CANDIDATE, run_trial, task_fixture
         from report import report
@@ -460,8 +511,9 @@ def main():
                     raise ValueError('no replicated baseline failure')
             except (OSError, ValueError, KeyError, TypeError, IndexError):
                 parser.error('supply complete 3-repeat stock dev baseline metrics with a recurring exposed grading failure')
-    for task in tasks:
-        fixture(task)  # Fail before model usage on malformed local fixtures.
+    if args.suite not in ('swebench', 'tbench'):
+        for task in tasks:
+            fixture(task)  # Fail before model usage on malformed local fixtures.
     scheduled = list(plan(tasks, args.repeats, stock_only=args.stock_only, candidate=candidate))
     with tempfile.TemporaryDirectory(prefix='reins-eval-') as folder:
         scratch = Path(folder)
@@ -493,11 +545,16 @@ def main():
                   'seconds_per_run': args.seconds, 'metrics_schema': 2,
                   'task_ids': [t['id'] for t in tasks], 'planned_runs': len(scheduled),
                   'arms': ['stock'] if args.stock_only else ['stock', candidate],
-                  'candidate_sha256': (hashlib.sha256(CANDIDATE.read_bytes()).hexdigest()
-                                       if args.suite == 'compaction' and not args.stock_only else None),
+                  'candidate_sha256': (hashlib.sha256((ROOT / 'eval/candidates/compaction-hint.ts').read_bytes()).hexdigest()
+                                       if candidate == 'compaction_hint' and not args.stock_only
+                                       and args.suite in ('compaction', 'stateful') else None),
+                  'behavior_probe_sha256': (hashlib.sha256(external_trial.BEHAVIOR_PROBE.read_bytes()).hexdigest()
+                                           if external and not args.stock_only else None),
                   'source_commit': PROJECT_COMMIT if args.suite in PINNED_PROJECT_SUITES else None,
-                  'processes_per_run': {'recovery': 2, 'compaction': 3}.get(args.suite, 1),
-                  'source_commits': ({t['id']: t['source_commit'] for t in tasks} if args.suite == 'upstream' else None),
+                  'processes_per_run': {'recovery': 2, 'compaction': 3, 'stateful': 4}.get(args.suite, 1),
+                  'source_commits': ({t['id']: t['source_commit'] for t in tasks} if args.suite == 'upstream'
+                                     else ({t['id']: t['source_commit'] for t in tasks} if external else None)),
+                  'grade_mode': 'separate' if external else 'inline',
                   'runner_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                   'fixtures_sha256': hashlib.sha256(fixture_bytes).hexdigest(),
                   'template_sha256': hashlib.sha256(TEMPLATE.read_bytes()).hexdigest()})
@@ -507,11 +564,19 @@ def main():
                 elif args.suite == 'compaction':
                     row = run_trial(pi, agent, args.model, args.thinking, args.seconds, task, arm,
                                     repetition, scratch, env, sys.modules[__name__])
+                elif external:
+                    row = external_trial.run_submission(pi, agent, args.model, args.thinking, args.seconds,
+                                                        task, arm, repetition, scratch, env, archive_root,
+                                                        args.submission_dir, args.suite, sys.modules[__name__])
+                elif args.suite == 'stateful':
+                    row = stateful_trial.run_stateful_trial(
+                        pi, agent, args.model, args.thinking, args.seconds, task, arm,
+                        repetition, scratch, env, sys.modules[__name__])
                 else:
                     row = run_one(pi, agent, args.model, args.thinking, args.seconds, task, arm, repetition, scratch, env)
                 emit(row)
                 print(f'{task["id"]} rep={repetition} {arm}: {row["status"]}', flush=True)
-                if row['status'] not in ('pass', 'grade_failed', 'scope_violation'):
+                if row['status'] not in ('pass', 'grade_failed', 'scope_violation', 'submitted'):
                     return 2  # Don't spend further requests after a runtime/provider failure.
     return 0
 

@@ -3,9 +3,15 @@
 !eval/run.py
 !eval/report.py
 !eval/compaction_trial.py
+!eval/external_trial.py
+!eval/swebench_adapter.py
+!eval/tbench_adapter.py
+!eval/stateful_trial.py
 !eval/compaction.json
+!eval/stateful.json
 !eval/candidates/
 !eval/candidates/compaction-hint.ts
+!eval/candidates/behavior-probe.ts
 !eval/tasks.json
 !eval/maintenance.json
 !eval/project.json
@@ -13,6 +19,7 @@
 !eval/upstream.json
 !eval/docker/
 !eval/docker/Dockerfile
+!eval/docker/dev-requirements.txt
 !eval/docker/squid.conf
 !prompts/
 !prompts/reins-verify.md

@@ -1,0 +1,58 @@
+[
+  {
+    "id": "pytest-dev__pytest-10356",
+    "split": "dev",
+    "prompt": "Marks inherited by a test class do not follow the class method resolution order with multiple inheritance. Collect the marks in an order consistent with Python MRO while keeping behavior for existing class and function marks.",
+    "archive": "pytest-dev__pytest-10356.tar",
+    "archive_sha256": "bf351956fd24eb316a05f31faec3ceb41d0ad33feeb29689d7781c83e9ecd7f4",
+    "source_commit": "3c1534944cbd34e8a41bc9e76818018fadefc9a1"
+  },
+  {
+    "id": "pylint-dev__pylint-8898",
+    "split": "dev",
+    "prompt": "Pylint mangles regular expressions containing commas when parsing comma-separated values for the bad-names-rgxs option. Preserve commas that belong to a regex (including quantifiers) without changing the behavior of ordinary multiple regex entries.",
+    "archive": "pylint-dev__pylint-8898.tar",
+    "archive_sha256": "3012663bdeb2d386adedb9783f29ba273af319ee2f47612064814012965acfa7",
+    "source_commit": "1f8c4d9eb185c16a2c1d881c054f015e1c2eb334"
+  },
+  {
+    "id": "pydata__xarray-6992",
+    "split": "dev",
+    "prompt": "Calling reset_index(..., drop=True) on a multi-index coordinate in xarray can leave a Dataset with more _coord_names than _variables, breaking DataVariables length/iteration and repr. Fix Dataset/index reset_index behavior so coordinate names and variables stay consistent across multi-index drops and conversions without breaking existing reset_index behavior.",
+    "archive": "pydata__xarray-6992.tar",
+    "archive_sha256": "4caecd73f648963e38f8cb6e003356474771b7f37072e5ab22cee03b967ed41a",
+    "source_commit": "45c0a114e2b7b27b83c9618bc05b36afac82183c"
+  },
+  {
+    "id": "pydata__xarray-6938",
+    "split": "dev",
+    "prompt": "Dataset.swap_dims() can mutate the original Dataset in place, changing the .dims of a data variable that was swapped into a dimension coordinate (for example after swap_dims -> rename_dims -> reset_index -> reset_coords -> swap_dims). Ensure swap_dims() does not mutate the original object while preserving normal dimension swapping behavior.",
+    "archive": "pydata__xarray-6938.tar",
+    "archive_sha256": "4a5c43a9fda0f00081897baf6f69b97dd20fab2f56442261b6ac5fedd0de96de",
+    "source_commit": "c4e40d991c28be51de9ac560ce895ac7f9b14924"
+  },
+  {
+    "id": "pydata__xarray-7229",
+    "split": "dev",
+    "prompt": "xarray.where(..., keep_attrs=True) overwrites coordinate attributes with the data variable's attributes. Preserve coordinate attributes when keep_attrs=True without breaking variable attribute handling in xarray.where.",
+    "archive": "pydata__xarray-7229.tar",
+    "archive_sha256": "b145e85e87cdee19b38097586ba76865fd29480112ded24263376b3fa6678734",
+    "source_commit": "3aa75c8d00a4a2d4acf10d80f76b937cadb666b7"
+  },
+  {
+    "id": "sphinx-doc__sphinx-8548",
+    "split": "holdout",
+    "prompt": "Sphinx autodoc omits inherited instance attributes documented at the parent class even when inherited members are requested. Include those attributes, while respecting the inherited-members option and preserving normal attribute documentation.",
+    "archive": "sphinx-doc__sphinx-8548.tar",
+    "archive_sha256": "6136e8b5cdd05cbd688d603791f4f3a30842ef8162f53966585a5e9ea93d04c1",
+    "source_commit": "dd1615c59dc6fff633e27dbb3861f2d27e1fb976"
+  },
+  {
+    "id": "pydata__xarray-3993",
+    "split": "holdout",
+    "prompt": "DataArray.integrate and Dataset.integrate expose different keywords for the same role. Make the coordinate keyword consistent across both while retaining compatibility with the old DataArray keyword.",
+    "archive": "pydata__xarray-3993.tar",
+    "archive_sha256": "b0414aa1119442c0855c0ca45482925faba2381506c0a17509ca3106cc97dd2b",
+    "source_commit": "8cc34cb412ba89ebca12fc84f76a9e452628f1bc"
+  }
+]

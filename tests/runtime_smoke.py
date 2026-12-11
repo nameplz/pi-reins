@@ -12,6 +12,7 @@ import time
 from pi_smoke import ROOT, model_stub
 import run as runner
 from compaction_trial import run_trial, task_fixture
+from external_trial import pack, run_submission
 
 HINT = 'An earlier tool result was shortened for context compaction.'
 
@@ -193,6 +194,29 @@ def graded_trial(root, pi, arm, *, correct=True):
         assert row['metrics']['assistant_reported_tokens']['totalTokens'] == 6 * 43, row
 
 
+def behavior_probe(root, pi):
+    with model_stub(lambda _body, _n: text_reply('Offline fixture.')) as (url, requests):
+        cli, work, env = context(root, url, pi)
+        scratch, subs = root / 'scratch', root / 'submissions'
+        scratch.mkdir()
+        subs.mkdir()
+        (work / 'module.py').write_text('VALUE = 1\n')
+        archive = root / 'example.tar'
+        task = {'id': 'example', 'archive': archive.name, 'archive_sha256': pack(work, archive)}
+        for n, (prompt, arm, activated) in enumerate((
+            ('Fix inherited precedence.', 'stock', False),
+            ('Fix inherited precedence.', 'behavior_probe', True),
+            ('Explain this output.', 'behavior_probe', False),
+        ), 1):
+            row = run_submission(pi, Path(cli[2]), 'runtime/stub', 'off', 15, dict(task, prompt=prompt), arm,
+                                 n, scratch, env, root, subs, 'swebench', runner)
+            assert row['status'] == 'submitted', row
+            body = requests[-1][1]
+            assert ('check which result wins' in json.dumps(body['messages'])) == activated
+            assert any(m['role'] == 'user' and prompt in str(m['content']) for m in body['messages'])
+    print('PASS: explicit behavior probe activates only for an order-sensitive prompt')
+
+
 def main():
     pi = shutil.which(os.environ.get('PI_BIN', 'pi'))
     if not pi:
@@ -208,6 +232,7 @@ def main():
         for arm in ('stock', 'compaction_hint'):
             graded_trial(root / f'graded-{arm}', pi, arm)
         graded_trial(root / 'graded-incorrect', pi, 'stock', correct=False)
+        behavior_probe(root / 'behavior-probe', pi)
     print('PASS: full compaction runner accepts the correct value and rejects a distractor despite a visible check marker')
     print('PASS: opt-in hint only on a resumed request after long tool output was compacted')
     print('PASS: 3/3 hard-killed Pi parents did not stop a live child; reopened context lacked its late result')

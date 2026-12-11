@@ -1,0 +1,51 @@
+# Benchmark v2: external task admission
+
+The public manifests contain **five dev and two holdout tasks for Track 1** and **two dev and two holdout tasks for Track 2** with initial workspace SHA-256 pins. All eleven were checked offline: each starter failed the intended graded behavior, and each reference passed the same grading protocol. These are **adapted subsets**, not official SWE-bench or Terminal-Bench leaderboard runs. Raw archives, original dataset rows, verifiers, and reference fixes are local, ignored artifacts under `.reins/v2/`; they are not shipped with Pi or staged in the OAuth runner. Holdout was exercised only for offline admission, not by an agent.
+
+## Track 1 — SWE-bench Verified
+
+Verified [revision `78f471bf…`](https://huggingface.co/datasets/SWE-bench/SWE-bench_Verified/tree/78f471bf655a3137b2e8a75af1501690ec009ec3), Parquet SHA-256 `030cfd7f2a704c4c0226e7f104c725a3b41230b1d3517f9c915ad7ea5be3fa25`, checked against downloaded bytes. The original four rows are labeled `1-4 hours`; the Round 2 dev expansion adds one `>4 hours` multi-file refactor bug (`pydata__xarray-6992`) and two `15 min - 1 hour` multi-file/subtle bugs (`pydata__xarray-6938`, `pydata__xarray-7229`) compatible with the Python 3.11 grader image without extra dependencies.
+
+| Split | Verified ID | Behavior | Adaptation |
+|---|---|---|---|
+| Dev | `pytest-dev__pytest-10356` | Inherited marks and class MRO | Provision generated `_pytest/_version.py`; omit incomplete parametrized regression node IDs. |
+| Dev | `pylint-dev__pylint-8898` | Parsing comma-bearing regex values in CLI config | Omit two unrelated symlink fixtures; omit an incomplete parametrized test ID. |
+| Dev | `pydata__xarray-6992` | `reset_index(..., drop=True)` leaving extra `_coord_names` (`>4 hours`) | Focused 20-node regression subset from the `FAIL_TO_PASS` test files. |
+| Dev | `pydata__xarray-6938` | `Dataset.swap_dims()` mutating the original object in place | Focused 20-node regression subset from the `FAIL_TO_PASS` test file. |
+| Dev | `pydata__xarray-7229` | `xr.where(..., keep_attrs=True)` overwriting coordinate attrs | Focused 20-node regression subset from the `FAIL_TO_PASS` test file. |
+| Holdout | `sphinx-doc__sphinx-8548` | Inherited instance documentation | Replaces #11510 because its reference did not pass the local environment; pin older docutils and Jinja2. |
+| Holdout | `pydata__xarray-3993` | Consistent integration keywords | Replaces SymPy #14248, whose historical checkout would not import on Python 3.11; use a focused subset of valid regression tests instead of all 2,398 upstream nodes. |
+
+Start from `git archive --format=tar <source_commit>` with the exact commit in `eval/swebench_subset.json`. For normalized archives, reproduce the above transformations before checking the manifest digest. Use the behavior-only prompt in the manifest. In the private grader material, preserve the pinned upstream `test_patch`, separate `FAIL_TO_PASS`/admitted `PASS_TO_PASS` target lists, and derive gold paths from the reference diff. Do not copy those private fields into the public manifest. The admitted base passes the regression checks and fails the bug checks; the reference passes both. The grader records changed-file overlap as a symptom, not as proof of a root cause.
+
+## Track 2 — Terminal-Bench 2.0
+
+Use [task revision `2fd12b88…`](https://github.com/laude-institute/terminal-bench-2/tree/2fd12b88aafdd04a52c298e3940bcb189f9766d6). Source instruction digests are SHA-256 of unmodified bytes, distinct from the workspace tar pins in `eval/tbench_subset.json`.
+
+| Split | Task | Source instruction SHA-256 | Adaptation |
+|---|---|---|---|
+| Dev | `cancel-async-tasks` | `23d22f7039b50682941652c716f96dac314b8585c32c133614cac77dc067f47e` | Empty starting workspace; stage the helper only in the offline grader. |
+| Dev | `regex-log` | `4f7ac05e70cf9220ea0f1e5a052c5f908cd0fa884e847d80b0bd51bae2e96f9c` | Replaces `fix-git`, whose required upstream repository was unavailable. |
+| Holdout | `sqlite-db-truncate` | `465c135cd80be49023ea3ecf8f1d840c679b3a960efe425d510894e417b9d802` | Copy the damaged input unchanged; verify recovery output. |
+| Holdout | `log-summary-date-ranges` | `c1d4516ad4ec2238209740eaf01291df9ab48b0028a3fc5df383c6f831453484` | Generate logs offline using the deterministic upstream generator and the date in the pinned instruction. |
+
+Translate `/app/` paths to workspace-relative paths in the prompts, grader tests and reference scripts. Bypass the upstream *test wrappers*, which download tools: run the unchanged test assertions with preinstalled pytest instead. The log task's reference likewise needs no package installation. The inputs are immutable. None of the adapted tasks requires runner egress beyond the existing OAuth/inference allowlist.
+
+## Rebuilding the pinned artifacts
+
+In a host-only sources directory, place the pinned `verified.parquet`, Git object stores containing the four Verified source commits named by task ID, and a `terminal-bench-2` Git checkout containing the pinned revision. Build the separate grader image first. Then run, for example:
+
+```sh
+uv run --no-project --python 3.12 --with pyarrow==19.0.1 python eval/materialize_external.py \
+  --sources .reins/v2/sources --output .reins/v2/rebuilt
+```
+
+The materializer checks all eight workspace digests and the dataset digest; the log generator runs inside a bounded, offline container. The regenerated private grader configurations matched the admitted configurations for all eight tasks. Do not add this output directory to Docker's OAuth build context or to Git.
+
+## Execution and limits
+
+The OAuth runner sees only public dev manifest bytes and initial workspaces. Each submitted snapshot is bounded and SHA-256-checked. Grade in a separate non-root, network-disabled Docker container with no host mount or OAuth profile, one container per submission. That prevents live Pi from reading hidden verifiers. It does not make pytest an adversarial security boundary when evaluating hostile submitted code. No raw grader output is exported from the live-batch path.
+
+A scoring correction was applied after inspecting the first Track 1 snapshots: both agents wrote project tests as well as source. The initial verdict excluded both submissions for changing protected test paths. Regrading the same snapshots on an isolated scoring copy restores the pinned test files and removes model-added tests before applying the hidden patch; submitted source edits are unchanged. This retains the original verifier and prevents normal developer-written tests from failing scope or changing the score. The initial scope verdict and corrected source-only verdict are recorded separately. Explicit verifier configuration is still immutable.
+
+Use `calibration_candidates`, `failure_categories` and `tokens_per_solved` to screen dev runs. Admission failures and infrastructure errors do not count as reproduced agent failures. A single first-pass miss is a screen; repeat a valid failure before designing one narrowly scoped intervention. If a grader checks an internal implementation or malformed input not specified in the task, compare it against an independent public-contract probe rather than treating the original score alone as proof of a harness failure.

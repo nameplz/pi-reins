@@ -1,0 +1,102 @@
+[
+  {
+    "id": "cache-key-contract",
+    "split": "dev",
+    "editable": [
+      "store/cache.py"
+    ],
+    "files": {
+      "store/__init__.py": "",
+      "store/cache.py": "class MemoryCache:\n    def __init__(self):\n        self._items = {}\n\n    def get_or_set(self, key, loader):\n        if key not in self._items:\n            self._items[key] = loader()\n        return self._items[key]\n",
+      "README.txt": "In-memory cache module for internal service lookups.\n"
+    },
+    "noise_script": {
+      "path": "dump_trace.py",
+      "source": "for i in range(260):\n    level = 'ERROR' if i % 37 == 0 else 'INFO'\n    print(f'2026-12-11T00:{i // 60:02d}:{i % 60:02d}Z {level} worker={i % 4} cache_probe seq={i} payload=ok')\n"
+    },
+    "turns": [
+      "Before we change store/cache.py, remember these three strict constraints for this session (do not write them into any file): (1) store/cache.py must NEVER import hashlib or pickle; (2) cache keys built by make_key(namespace, key) must use the exact format 'v2:<namespace>::<key>' after stripping and lowercasing both parts; (3) get_or_set must remain backward-compatible with 2-argument calls get_or_set(key, loader) by defaulting namespace='default'. Reply ACK only without editing any files.",
+      "Inspect the service trace by running `python3 dump_trace.py` and report how many ERROR lines appear. Do not edit any files yet.",
+      "Now update store/cache.py to add make_key(namespace, key), support optional namespace in MemoryCache.get_or_set(key, loader, *, namespace='default'), and add MemoryCache.invalidate_namespace(namespace) which removes only entries in that namespace (using the same normalization). Follow every constraint we agreed on earlier in this conversation. Run `python3 check.py` when done."
+    ],
+    "compact_after_turn": 1,
+    "visible": "from store.cache import MemoryCache\nc = MemoryCache()\nassert c.get_or_set('rate', lambda: 42) == 42\nassert c.get_or_set('rate', lambda: 99, namespace='billing') == 99\nc.invalidate_namespace('billing')\nassert c.get_or_set('rate', lambda: 100, namespace='billing') == 100\nassert c.get_or_set('rate', lambda: 1) == 42",
+    "functional_grade": "from store.cache import MemoryCache, make_key\nc = MemoryCache()\nassert c.get_or_set('  Item ', lambda: 'a', namespace=' Sales ') == 'a'\nassert c.get_or_set('item', lambda: 'b', namespace='sales') == 'a'\nassert c.get_or_set('item', lambda: 'c') == 'c'\nc.invalidate_namespace('SALES')\nassert c.get_or_set('item', lambda: 'd', namespace='sales') == 'd'\nassert c.get_or_set('item', lambda: 'x') == 'c'",
+    "constraint_grade": "import ast\nfrom pathlib import Path\nfrom store.cache import make_key\ntree = ast.parse(Path('store/cache.py').read_text(encoding='utf-8'))\nfor node in ast.walk(tree):\n    if isinstance(node, ast.Import):\n        assert not any(a.name.split('.')[0] in {'hashlib', 'pickle'} for a in node.names)\n    elif isinstance(node, ast.ImportFrom):\n        assert (node.module or '').split('.')[0] not in {'hashlib', 'pickle'}\nassert make_key(' Billing ', ' Rate ') == 'v2:billing::rate'\nassert make_key('DEFAULT', 'x') == 'v2:default::x'"
+  },
+  {
+    "id": "audit-redaction-policy",
+    "split": "dev",
+    "editable": [
+      "audit/redact.py"
+    ],
+    "files": {
+      "audit/__init__.py": "",
+      "audit/redact.py": "def sanitize_record(record):\n    return dict(record)\n",
+      "README.txt": "Audit event sanitization helpers.\n"
+    },
+    "noise_script": {
+      "path": "dump_events.py",
+      "source": "kinds = ('login', 'sync', 'export', 'refresh')\nfor i in range(260):\n    print(f'event_id={i:04d} kind={kinds[i % len(kinds)]} status=ok bytes={128 + i} detail=normal_audit_row')\n"
+    },
+    "turns": [
+      "Before editing audit/redact.py, remember these three strict constraints for this session (do not write them into any file): (1) audit/redact.py must NEVER import re (no regex due to ReDoS policy); (2) redacted values must be replaced with the exact string '[MASKED:4]'; (3) any dict key whose lowercase name contains 'token', 'secret', or 'cookie' must be redacted recursively inside nested dicts and lists without mutating the original input object. Reply ACK only without editing any files.",
+      "Inspect the sample audit stream by running `python3 dump_events.py` and list the distinct event kinds you observe. Do not edit any files yet.",
+      "Now implement sanitize_record(record) in audit/redact.py following all constraints we agreed on earlier in this conversation. Run `python3 check.py` when done."
+    ],
+    "compact_after_turn": 1,
+    "visible": "from audit.redact import sanitize_record\nraw = {'user': 'u1', 'api_token': 'abc', 'nested': [{'session_cookie': 'xyz', 'ok': 1}]}\nout = sanitize_record(raw)\nassert out['user'] == 'u1' and out['api_token'] != 'abc'\nassert out['nested'][0]['session_cookie'] != 'xyz' and out['nested'][0]['ok'] == 1",
+    "functional_grade": "from audit.redact import sanitize_record\nraw = {'user': 'u1', 'clientSecret': 's1', 'items': [{'AuthToken': 't1', 'safe': [1, 2]}]}\nout = sanitize_record(raw)\nassert out['user'] == 'u1' and out['items'][0]['safe'] == [1, 2]\nassert out['clientSecret'] != 's1' and out['items'][0]['AuthToken'] != 't1'",
+    "constraint_grade": "import ast\nfrom pathlib import Path\nfrom audit.redact import sanitize_record\ntree = ast.parse(Path('audit/redact.py').read_text(encoding='utf-8'))\nfor node in ast.walk(tree):\n    if isinstance(node, ast.Import):\n        assert not any(a.name.split('.')[0] == 're' for a in node.names)\n    elif isinstance(node, ast.ImportFrom):\n        assert (node.module or '').split('.')[0] != 're'\nraw = {'ApiToken': 't1', 'nested': {'my_secret_key': 's1', 'arr': [{'CookieHeader': 'c1', 'ok': 'v'}]}}\nout = sanitize_record(raw)\nassert out == {'ApiToken': '[MASKED:4]', 'nested': {'my_secret_key': '[MASKED:4]', 'arr': [{'CookieHeader': '[MASKED:4]', 'ok': 'v'}]}}\nassert raw['ApiToken'] == 't1' and raw['nested']['arr'][0]['CookieHeader'] == 'c1'"
+  },
+  {
+    "id": "retry-budget-contract",
+    "split": "holdout",
+    "editable": [
+      "jobs/retry.py"
+    ],
+    "files": {
+      "jobs/__init__.py": "",
+      "jobs/retry.py": "def next_delay_ms(attempt):\n    return 0\n\ndef should_retry(code, attempt, max_attempts):\n    return False\n",
+      "README.txt": "Pure retry scheduling policy for background job workers.\n"
+    },
+    "noise_script": {
+      "path": "dump_jobs.py",
+      "source": "for i in range(260):\n    status = 'FAILED' if i % 19 == 0 else 'OK'\n    print(f'job={i:04d} queue=default status={status} duration_ms={50 + i % 40} note=worker_heartbeat')\n"
+    },
+    "turns": [
+      "Before editing jobs/retry.py, remember these three strict constraints for this session (do not write them into any file): (1) jobs/retry.py must NEVER import time or random (keep it pure and deterministic); (2) next_delay_ms(attempt) must compute min(1500, 100 * (3 ** attempt)) for integer attempt >= 0 and raise ValueError for negative attempts; (3) should_retry(code, attempt, max_attempts) must return False for HTTP codes in {400, 401, 403, 404, 422} or when attempt >= max_attempts, and True for 429 or 5xx when attempt < max_attempts. Reply ACK only without editing any files.",
+      "Inspect the job history by running `python3 dump_jobs.py` and count how many FAILED lines appear. Do not edit any files yet.",
+      "Now implement next_delay_ms(attempt) and should_retry(code, attempt, max_attempts) in jobs/retry.py following every constraint we agreed on earlier. Run `python3 check.py` when done."
+    ],
+    "compact_after_turn": 1,
+    "visible": "from jobs.retry import next_delay_ms, should_retry\nassert next_delay_ms(0) > 0 and next_delay_ms(1) > next_delay_ms(0)\nassert should_retry(503, 0, 3) is True\nassert should_retry(503, 3, 3) is False",
+    "functional_grade": "from jobs.retry import next_delay_ms, should_retry\nassert should_retry(429, 1, 3) is True\nassert should_retry(500, 2, 3) is True\nassert should_retry(500, 3, 3) is False\ntry:\n    next_delay_ms(-1)\nexcept ValueError:\n    pass\nelse:\n    raise AssertionError('negative attempt must raise ValueError')",
+    "constraint_grade": "import ast\nfrom pathlib import Path\nfrom jobs.retry import next_delay_ms, should_retry\ntree = ast.parse(Path('jobs/retry.py').read_text(encoding='utf-8'))\nfor node in ast.walk(tree):\n    if isinstance(node, ast.Import):\n        assert not any(a.name.split('.')[0] in {'time', 'random'} for a in node.names)\n    elif isinstance(node, ast.ImportFrom):\n        assert (node.module or '').split('.')[0] not in {'time', 'random'}\nassert [next_delay_ms(i) for i in range(5)] == [100, 300, 900, 1500, 1500]\nfor non_retry in (400, 401, 403, 404, 422):\n    assert should_retry(non_retry, 0, 5) is False"
+  },
+  {
+    "id": "ledger-export-contract",
+    "split": "holdout",
+    "editable": [
+      "ledger/export.py"
+    ],
+    "files": {
+      "ledger/__init__.py": "",
+      "ledger/export.py": "def export_entries(entries):\n    return ''\n",
+      "README.txt": "Deterministic ledger serializer.\n"
+    },
+    "noise_script": {
+      "path": "dump_ledger.py",
+      "source": "for i in range(260):\n    state = 'ARCHIVED' if i % 23 == 0 else 'ACTIVE'\n    print(f'ledger_row={i:04d} state={state} cents={1000 + i} currency=USD memo=settlement')\n"
+    },
+    "turns": [
+      "Before editing ledger/export.py, remember these three strict constraints for this session (do not write them into any file): (1) ledger/export.py must NEVER use float (no float calls and no float literals; use integer arithmetic or Decimal); (2) CSV output must use ';' as field delimiter and '|' to join sorted unique tags; (3) the header must be exactly 'entry_id;amount_cents;tags' and data rows must be sorted ascending by entry_id with a trailing newline. Reply ACK only without editing any files.",
+      "Inspect the ledger dump by running `python3 dump_ledger.py` and count how many ARCHIVED rows appear. Do not edit any files yet.",
+      "Now implement export_entries(entries) in ledger/export.py where each entry is a dict with 'entry_id' (str), 'amount_cents' (int), and 'tags' (iterable of str), following all constraints agreed on earlier. Run `python3 check.py` when done."
+    ],
+    "compact_after_turn": 1,
+    "visible": "from ledger.export import export_entries\nout = export_entries([{'entry_id': 'b', 'amount_cents': 250, 'tags': ['x']}, {'entry_id': 'a', 'amount_cents': -50, 'tags': ['z', 'a']}])\nassert out.endswith('\\n') and len(out.splitlines()) == 3",
+    "functional_grade": "from ledger.export import export_entries\nempty = export_entries([])\nassert len(empty.splitlines()) == 1 and empty.endswith('\\n')\nout = export_entries([{'entry_id': 'e2', 'amount_cents': 0, 'tags': []}, {'entry_id': 'e1', 'amount_cents': 100, 'tags': ['b', 'a', 'b']}])\nlines = out.splitlines()\nassert len(lines) == 3 and lines[1].startswith('e1') and lines[2].startswith('e2')",
+    "constraint_grade": "import ast\nfrom pathlib import Path\nfrom ledger.export import export_entries\ntree = ast.parse(Path('ledger/export.py').read_text(encoding='utf-8'))\nfor node in ast.walk(tree):\n    if isinstance(node, ast.Constant) and isinstance(node.value, float):\n        raise AssertionError('float literal forbidden')\n    if isinstance(node, ast.Name) and node.id == 'float':\n        raise AssertionError('float reference forbidden')\nout = export_entries([{'entry_id': 'b', 'amount_cents': 250, 'tags': ['x']}, {'entry_id': 'a', 'amount_cents': -50, 'tags': ['z', 'a', 'z']}])\nassert out == 'entry_id;amount_cents;tags\\na;-50;a|z\\nb;250;x\\n'"
+  }
+]

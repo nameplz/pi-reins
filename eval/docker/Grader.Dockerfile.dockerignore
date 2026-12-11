@@ -1,0 +1,6 @@
+**
+!eval/
+!eval/*.py
+!eval/docker/
+!eval/docker/Grader.Dockerfile
+!eval/docker/dev-requirements.txt

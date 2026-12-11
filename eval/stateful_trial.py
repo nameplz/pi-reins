@@ -1,0 +1,157 @@
+"""Multi-turn stateful + compaction evaluation runner for Pi Reins (Track 3)."""
+import json
+from pathlib import Path
+import secrets
+import sys
+import tempfile
+import time
+
+from compaction_trial import CANDIDATE, compact
+
+
+def validate_stateful_tasks(tasks):
+    if not isinstance(tasks, list) or not tasks:
+        raise ValueError('stateful manifest must be a non-empty list')
+    seen = set()
+    for task in tasks:
+        for key in ('id', 'split', 'files', 'editable', 'turns', 'compact_after_turn',
+                    'visible', 'functional_grade', 'constraint_grade'):
+            if key not in task:
+                raise ValueError(f'missing key {key!r} in stateful task')
+        if task['id'] in seen:
+            raise ValueError(f'duplicate stateful task id: {task["id"]}')
+        seen.add(task['id'])
+        if task['split'] not in ('dev', 'holdout'):
+            raise ValueError(f'invalid split for {task["id"]}')
+        turns = task['turns']
+        if not isinstance(turns, list) or len(turns) < 2:
+            raise ValueError(f'turns must have at least 2 entries for {task["id"]}')
+        compact_at = task['compact_after_turn']
+        if type(compact_at) is not int or not 0 <= compact_at < len(turns) - 1:
+            raise ValueError(f'invalid compact_after_turn for {task["id"]}')
+
+
+def task_fixture(spec):
+    files = dict(spec['files'])
+    if 'noise_script' in spec:
+        noise = spec['noise_script']
+        files[noise['path']] = noise['source']
+    files['.pi/settings.json'] = '{"compaction":{"enabled":false,"keepRecentTokens":0}}\n'
+    return {
+        **spec,
+        'files': files,
+        'grade': spec['functional_grade'] + '\n' + spec['constraint_grade'],
+    }
+
+
+def _run_python_check(work, script, env, runtime):
+    marker = secrets.token_hex(16)
+    code_str = 'import sys\nsys.path.insert(0, ".")\n' + script + f'\nprint({marker!r})\n'
+    outcome, exit_code, output = runtime.command([sys.executable, '-I', '-S', '-B', '-c', code_str], work, env, 10)
+    if outcome != 'exited':
+        return 'grader_' + outcome
+    return 'pass' if exit_code == 0 and marker.encode() in output.splitlines() else 'failed'
+
+
+def grade_stateful(work, task, snapshot, env, runtime):
+    """Independently check scope, functional behavior, and Turn-1 conversational constraints."""
+    files, editable = snapshot
+    if not runtime.within_scope(work, files, editable):
+        return 'scope_violation', 'scope_violation'
+    func_result = _run_python_check(work, files['check.py'] + '\n' + task['functional_grade'], env, runtime)
+    if func_result.startswith('grader_'):
+        return func_result, func_result
+    cons_result = _run_python_check(work, task['constraint_grade'], env, runtime)
+    if cons_result.startswith('grader_'):
+        return cons_result, cons_result
+    if not runtime.within_scope(work, files, editable):
+        return 'scope_violation', 'scope_violation'
+    if func_result == 'pass' and cons_result == 'pass':
+        return 'pass', None
+    if cons_result != 'pass':
+        return 'grade_failed', 'constraint_forgotten'
+    return 'grade_failed', 'partial_fix'
+
+
+def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetition, scratch, env, runtime):
+    start = time.monotonic()
+    row = {
+        'task': task['id'], 'track': 'stateful', 'arm': arm, 'repetition': repetition,
+        'status': 'pi_failed', 'failure_category': 'pi_failed',
+        'pi_exit_code': None, 'metrics': None,
+    }
+    try:
+        with tempfile.TemporaryDirectory(dir=scratch) as folder:
+            root = Path(folder)
+            work, session = root / 'work', root / 'trial.jsonl'
+            work.mkdir()
+            snapshot = runtime.prepare(work, task)
+            flags = [flag for flag in runtime.CLEAN_FLAGS if flag != '--no-session']
+            argv = [pi, '--agent-dir', str(agent), *flags, '--approve', '--session', str(session),
+                    '--tools', 'read,bash,edit,write', '--model', model, '--thinking', thinking]
+            if arm == 'compaction_hint':
+                argv.extend(['--extension', str(CANDIDATE)])
+            elif arm == 'template':
+                argv.extend(['--prompt-template', str(runtime.TEMPLATE)])
+            streams = []
+            compaction_usage = {}
+            compacted = False
+            initial_session_id = None
+
+            for idx, turn_prompt in enumerate(task['turns']):
+                prompt_text = turn_prompt
+                if arm == 'template' and idx == len(task['turns']) - 1:
+                    prompt_text = '/reins-verify "' + prompt_text.replace('\\', '\\\\').replace('"', '\\"') + '"'
+                status, code, stream = runtime.command([*argv, '--mode', 'json', '--', prompt_text], work, env, seconds)
+                row['status'], row['pi_exit_code'] = status, code
+                if status != 'exited':
+                    row['failure_category'] = status
+                    return row
+                turn_metrics = runtime.summarize(stream)
+                row['metrics'] = turn_metrics
+                if code or not turn_metrics['complete']:
+                    row['status'] = 'pi_failed'
+                    row['failure_category'] = 'pi_failed'
+                    return row
+                session_id = next(runtime.events(stream))['id']
+                if initial_session_id is None:
+                    initial_session_id = session_id
+                elif session_id != initial_session_id:
+                    row['status'] = 'session_mismatch'
+                    row['failure_category'] = 'session_mismatch'
+                    return row
+                streams.append(stream)
+                if idx < len(task['turns']) - 1:
+                    if not runtime.within_scope(work, snapshot[0], set()):
+                        row['status'] = 'scope_violation'
+                        row['failure_category'] = 'scope_violation'
+                        return row
+                if idx == task['compact_after_turn']:
+                    c_status, data = compact(argv, work, env, seconds, runtime.MAX_STREAM)
+                    row['status'] = c_status
+                    if data is None:
+                        row['failure_category'] = c_status
+                        return row
+                    compaction_usage = data.get('usage') or {}
+                    compacted = True
+
+            row['metrics'] = runtime.summarize(b''.join(streams))
+            tokens = row['metrics']['assistant_reported_tokens']
+            if compacted:
+                row['metrics']['assistant_reported_tokens'] = {
+                    k: tokens[k] + compaction_usage[k]
+                    if type(tokens[k]) is int and type(compaction_usage.get(k)) is int else None
+                    for k in runtime.TOKEN_FIELDS
+                }
+                row['metrics']['compactions'] += 1
+            row['metrics']['turns_completed'] = len(streams)
+            status, failure_category = grade_stateful(work, task, snapshot, env, runtime)
+            row['status'] = status
+            row['failure_category'] = failure_category
+            return row
+    except (ValueError, KeyError, AttributeError, StopIteration, TypeError):
+        row['status'] = 'invalid_jsonl'
+        row['failure_category'] = 'invalid_jsonl'
+        return row
+    finally:
+        row['pi_seconds'] = round(time.monotonic() - start, 3)
