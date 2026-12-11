@@ -31,6 +31,18 @@ Use [task revision `2fd12b88…`](https://github.com/laude-institute/terminal-be
 
 Translate `/app/` paths to workspace-relative paths in the prompts, grader tests and reference scripts. Bypass the upstream *test wrappers*, which download tools: run the unchanged test assertions with preinstalled pytest instead. The log task's reference likewise needs no package installation. The inputs are immutable. None of the adapted tasks requires runner egress beyond the existing OAuth/inference allowlist.
 
+## Track 3 — Stateful Multi-Turn & Multi-Compaction (`eval/stateful.json`)
+
+The Track 3 suite retains the original two single-compaction dev baselines (`cache-key-contract`, `audit-redaction-policy`) and two holdout tasks (`retry-budget-contract`, `ledger-export-contract`), and adds three multi-turn, double-compaction (`compact_after_turns: [1, 3]`) dev tasks combining initial conversational constraints, middle/tail evidence from >8 KB inspection script outputs, mid-session requirement revisions, and multi-file edits. All graded requirements are explicitly stated in conversation turns or workspace script outputs.
+
+| Split | Task ID | Turns / Compactions | Editable files | Key state-retention contract | Offline admission |
+|---|---|---|---|---|---|
+| Dev | `billing-proration-revisions` | 5 turns / 2 compactions (`[1, 3]`) | `billing/prorate.py`, `billing/invoice.py` | Turn 1 no-`float`/currency/order + middle/tail `POLICY_EXCEPTION`, `TAX_EXEMPT_REGION`, `SURCHARGE` from two >8 KB scripts + Turn 3 `policy_version` + Turn 4 revisions (`ROUND_HALF_UP` → `ROUND_HALF_EVEN`, min charge `50` → `75` cents). | `base`: `grade_failed`; forgotten-constraint: `constraint_forgotten`; `reference`: `pass` (no scope violation). |
+| Dev | `router-acl-rollout` | 5 turns / 2 compactions (`[1, 3]`) | `net/acl.py`, `net/router.py` | Turn 1 no-`re`/`ipaddress`, 3-key output, `default_deny` + middle/tail `RESERVED_PATH`, `BLOCKED_HEADER`, `INTERNAL_PREFIX`, `DEPRECATED_METHOD` from two >8 KB scripts + Turn 4 precedence revision (exact `allow` beats wildcard `deny`). | `base`: `grade_failed`; forgotten-constraint: `constraint_forgotten`; `reference`: `pass` (no scope violation). |
+| Dev | `pipeline-schema-migration` | 6 turns / 2 compactions (`[1, 3]`) | `etl/normalize.py`, `etl/validate.py`, `etl/pipeline.py` | Turn 1 no-`datetime`/`json`, non-mutating, structured `accepted`/`rejected` + middle/tail `ALIAS_STATUS`, `LEGACY_FIELD_RENAME`, exact `REQUIRED_ERROR_CODE`s and bounds from two >8 KB scripts + Turn 4 status-set expansion and `extra_tag='v3-migrated'`. | `base`: `grade_failed`; forgotten-constraint: `constraint_forgotten`; `reference`: `pass` (no scope violation). |
+
+Verified offline via `npm test` (`tests/test_benchmark_v2.py::BenchmarkV2Tests::test_stateful_fixtures_detect_initial_bug_forgotten_constraint_and_reference`). `eval/stateful_trial.py` supports both legacy `compact_after_turn` (int) and `compact_after_turns` (sorted list of distinct turn indices) while summing reported compaction usage across all compactions.
+
 ## Rebuilding the pinned artifacts
 
 In a host-only sources directory, place the pinned `verified.parquet`, Git object stores containing the four Verified source commits named by task ID, and a `terminal-bench-2` Git checkout containing the pinned revision. Build the separate grader image first. Then run, for example:

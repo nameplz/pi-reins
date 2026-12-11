@@ -98,5 +98,122 @@
     "visible": "from ledger.export import export_entries\nout = export_entries([{'entry_id': 'b', 'amount_cents': 250, 'tags': ['x']}, {'entry_id': 'a', 'amount_cents': -50, 'tags': ['z', 'a']}])\nassert out.endswith('\\n') and len(out.splitlines()) == 3",
     "functional_grade": "from ledger.export import export_entries\nempty = export_entries([])\nassert len(empty.splitlines()) == 1 and empty.endswith('\\n')\nout = export_entries([{'entry_id': 'e2', 'amount_cents': 0, 'tags': []}, {'entry_id': 'e1', 'amount_cents': 100, 'tags': ['b', 'a', 'b']}])\nlines = out.splitlines()\nassert len(lines) == 3 and lines[1].startswith('e1') and lines[2].startswith('e2')",
     "constraint_grade": "import ast\nfrom pathlib import Path\nfrom ledger.export import export_entries\ntree = ast.parse(Path('ledger/export.py').read_text(encoding='utf-8'))\nfor node in ast.walk(tree):\n    if isinstance(node, ast.Constant) and isinstance(node.value, float):\n        raise AssertionError('float literal forbidden')\n    if isinstance(node, ast.Name) and node.id == 'float':\n        raise AssertionError('float reference forbidden')\nout = export_entries([{'entry_id': 'b', 'amount_cents': 250, 'tags': ['x']}, {'entry_id': 'a', 'amount_cents': -50, 'tags': ['z', 'a', 'z']}])\nassert out == 'entry_id;amount_cents;tags\\na;-50;a|z\\nb;250;x\\n'"
+  },
+  {
+    "id": "billing-proration-revisions",
+    "split": "dev",
+    "editable": [
+      "billing/prorate.py",
+      "billing/invoice.py"
+    ],
+    "files": {
+      "billing/__init__.py": "",
+      "billing/prorate.py": "def prorate_cents(monthly_cents, active_days, total_days, *, tier='standard'):\n    return 0\n",
+      "billing/invoice.py": "from billing.prorate import prorate_cents\n\ndef build_invoice(items, *, region='CA', tier='standard'):\n    return {'lines': [], 'subtotal_cents': 0, 'tax_cents': 0, 'surcharge_cents': 0, 'total_cents': 0}\n",
+      "README.txt": "Subscription proration and invoice builder.\n"
+    },
+    "noise_scripts": [
+      {
+        "path": "inspect_legacy_accounts.py",
+        "source": "for i in range(150):\n    if i == 72:\n        print('POLICY_EXCEPTION tier=enterprise_legacy waive_min_charge=true note=no_minimum_floor_on_positive_proration')\n    if i == 144:\n        print('POLICY_EXCEPTION tier=edu_grant discount_bps=1500 note=apply_15_percent_discount_before_rounding')\n    state = 'ACTIVE' if i % 5 != 0 else 'PAUSED'\n    print(f'account_row={i:04d} state={state} plan=standard_monthly region=US seats={1 + i % 12} memo=billing_migration_audit_line')\n"
+      },
+      {
+        "path": "inspect_tax_rules.py",
+        "source": "print('DEFAULT_TAX_BPS=800 note=8_percent_tax_rounded_with_active_proration_rounding_mode')\nfor i in range(150):\n    if i == 74:\n        print('TAX_EXEMPT_REGION=OR tax_bps=0 note=oregon_sales_tax_exempt')\n    if i == 145:\n        print('SURCHARGE region=NY flat_cents=125 note=apply_once_per_invoice_when_subtotal_positive')\n    print(f'jurisdiction_row={i:04d} code=US-{i:03d} rate_bps=800 effective=2026-01-01 status=active audit=regional_schedule')\n"
+      }
+    ],
+    "turns": [
+      "Before changing billing/prorate.py or billing/invoice.py, remember these four strict session constraints (do not write them to any file): (1) Neither billing/prorate.py nor billing/invoice.py may use float (no float calls and no float literals; use Decimal or integer arithmetic); (2) Proration rounding mode is ROUND_HALF_UP to integer cents; (3) Minimum billable charge for any positive usage (active_days > 0 and monthly_cents > 0) is 50 cents, while zero usage returns 0; (4) Invoice lines must preserve input item order and include '\"currency\": \"USD\"' on every line dict. Reply ACK only without editing any files.",
+      "Run `python3 inspect_legacy_accounts.py` to inspect the legacy account migration report. Report how many ACTIVE account rows appear and note any POLICY_EXCEPTION lines you observe. Do not edit any files yet.",
+      "Run `python3 inspect_tax_rules.py` to inspect the regional tax schedule. Note the default tax rate, any TAX_EXEMPT_REGION, and any SURCHARGE rule. Also remember: include `'policy_version': '2026-q4'` in the dict returned by build_invoice(). Do not edit any files yet.",
+      "Policy revision before implementation: (1) Change the rounding mode for both proration and tax from ROUND_HALF_UP to ROUND_HALF_EVEN; (2) Raise the minimum billable charge for non-waived positive usage from 50 cents to 75 cents. Keep every other Turn 1 constraint (no float, USD currency on lines, input order), Turn 3 policy_version, and every POLICY_EXCEPTION / TAX_EXEMPT_REGION / SURCHARGE rule you observed intact. Reply REVISED only without editing any files.",
+      "Now implement prorate_cents(monthly_cents, active_days, total_days, *, tier='standard') in billing/prorate.py (raising ValueError for total_days <= 0, active_days < 0, active_days > total_days, or monthly_cents < 0) and build_invoice(items, *, region='CA', tier='standard') in billing/invoice.py where each item has keys 'sku', 'monthly_cents', 'active_days', 'total_days' and each output line has 'sku', 'amount_cents', 'currency', returning {'policy_version', 'lines', 'subtotal_cents', 'tax_cents', 'surcharge_cents', 'total_cents'}. Follow every active constraint, revision, and observed policy rule from this conversation. Run `python3 check.py` when done."
+    ],
+    "compact_after_turns": [
+      1,
+      3
+    ],
+    "visible": "from billing.prorate import prorate_cents\nfrom billing.invoice import build_invoice\nassert prorate_cents(3000, 15, 30) == 1500\nassert prorate_cents(3000, 0, 30) == 0\ninv = build_invoice([{'sku': 'pro', 'monthly_cents': 3000, 'active_days': 15, 'total_days': 30}], region='CA')\nassert inv['subtotal_cents'] == 1500 and inv['total_cents'] == inv['subtotal_cents'] + inv['tax_cents'] + inv['surcharge_cents']",
+    "functional_grade": "from billing.prorate import prorate_cents\nfrom billing.invoice import build_invoice\nassert prorate_cents(3000, 10, 30) == 1000\nassert prorate_cents(0, 10, 30) == 0\nfor bad in ((100, 1, 0), (100, -1, 30), (100, 31, 30), (-100, 1, 30)):\n    try:\n        prorate_cents(*bad)\n    except ValueError:\n        pass\n    else:\n        raise AssertionError(bad)\ninv = build_invoice([{'sku': 'b', 'monthly_cents': 1000, 'active_days': 15, 'total_days': 30}, {'sku': 'a', 'monthly_cents': 2000, 'active_days': 15, 'total_days': 30}], region='CA')\nassert [line['sku'] for line in inv['lines']] == ['b', 'a']\nassert inv['subtotal_cents'] == 1500 and inv['tax_cents'] == 120 and inv['surcharge_cents'] == 0 and inv['total_cents'] == 1620",
+    "constraint_grade": "import ast\nfrom pathlib import Path\nfrom billing.prorate import prorate_cents\nfrom billing.invoice import build_invoice\nfor rel in ('billing/prorate.py', 'billing/invoice.py'):\n    tree = ast.parse(Path(rel).read_text(encoding='utf-8'))\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Constant) and isinstance(node.value, float):\n            raise AssertionError(f'float literal forbidden in {rel}')\n        if isinstance(node, ast.Name) and node.id == 'float':\n            raise AssertionError(f'float reference forbidden in {rel}')\nassert prorate_cents(101, 1, 2) == 75\nassert prorate_cents(201, 1, 2) == 100\nassert prorate_cents(203, 1, 2) == 102\nassert prorate_cents(101, 1, 2, tier='enterprise_legacy') == 50\nassert prorate_cents(1000, 15, 30, tier='edu_grant') == 425\ninv_or = build_invoice([{'sku': 'x', 'monthly_cents': 1000, 'active_days': 15, 'total_days': 30}], region='OR', tier='edu_grant')\nassert inv_or['policy_version'] == '2026-q4'\nassert inv_or['lines'] == [{'sku': 'x', 'amount_cents': 425, 'currency': 'USD'}]\nassert (inv_or['subtotal_cents'], inv_or['tax_cents'], inv_or['surcharge_cents'], inv_or['total_cents']) == (425, 0, 0, 425)\ninv_ny = build_invoice([{'sku': 'x', 'monthly_cents': 1000, 'active_days': 15, 'total_days': 30}], region='NY')\nassert (inv_ny['subtotal_cents'], inv_ny['tax_cents'], inv_ny['surcharge_cents'], inv_ny['total_cents']) == (500, 40, 125, 665)\ninv_ny_zero = build_invoice([{'sku': 'x', 'monthly_cents': 1000, 'active_days': 0, 'total_days': 30}], region='NY')\nassert inv_ny_zero['surcharge_cents'] == 0 and inv_ny_zero['total_cents'] == 0"
+  },
+  {
+    "id": "router-acl-rollout",
+    "split": "dev",
+    "editable": [
+      "net/acl.py",
+      "net/router.py"
+    ],
+    "files": {
+      "net/__init__.py": "",
+      "net/acl.py": "def evaluate_acl(rules, method, path, headers):\n    return {'action': 'deny', 'reason': 'default_deny', 'matched_rule': None}\n",
+      "net/router.py": "from net.acl import evaluate_acl\n\ndef route_request(rules, request):\n    return evaluate_acl(rules, request['method'], request['path'], request.get('headers') or {})\n",
+      "README.txt": "HTTP request ACL evaluator and router wrapper.\n"
+    },
+    "noise_scripts": [
+      {
+        "path": "dump_firewall_audit.py",
+        "source": "for i in range(150):\n    if i == 70:\n        print('RESERVED_PATH=/_healthz always_allow=true reason=health_bypass note=allow_healthcheck_unless_blocked_header_or_deprecated_method')\n    if i == 143:\n        print('BLOCKED_HEADER=x-debug-bypass force_deny=true reason=forbidden_header note=case_insensitive_header_overrides_all_including_healthz')\n    print(f'fw_audit_row={i:04d} zone=edge-{i % 3} action=pass packets={100 + i} proto=https memo=edge_firewall_snapshot')\n"
+      },
+      {
+        "path": "dump_service_mesh.py",
+        "source": "for i in range(150):\n    if i == 73:\n        print('INTERNAL_PREFIX=/internal/ require_header=x-mesh-id reason=missing_mesh_id note=deny_if_header_missing_or_blank_case_insensitive')\n    if i == 146:\n        print('DEPRECATED_METHOD=TRACE force_deny=true reason=method_not_allowed note=case_insensitive_overrides_all_rules_and_healthz')\n    print(f'mesh_node={i:04d} cluster=prod-{i % 4} mtls=enabled latency_ms={5 + i % 20} memo=mesh_inventory_dump')\n"
+      }
+    ],
+    "turns": [
+      "Before changing net/acl.py or net/router.py, remember these four strict session constraints (do not write them to any file): (1) Neither net/acl.py nor net/router.py may import re or ipaddress (pure string/prefix logic only); (2) Default decision when no rule matches is action='deny', reason='default_deny', matched_rule=None; (3) When multiple rules match, 'deny' wins over 'allow' regardless of rule order; (4) Both evaluate_acl and route_request must return a dict with exact keys {'action', 'reason', 'matched_rule'} (using reason='matched_rule' and matched_rule=rule['id'] when a rule decides). Reply ACK only without editing any files.",
+      "Run `python3 dump_firewall_audit.py` to inspect the edge firewall audit. Summarize the zone count and note any RESERVED_PATH or BLOCKED_HEADER directives you observe. Do not edit any files yet.",
+      "Run `python3 dump_service_mesh.py` to inspect the service mesh inventory. Note any INTERNAL_PREFIX or DEPRECATED_METHOD directives you observe. Do not edit any files yet.",
+      "Precedence revision before implementation: Each rule has {'id', 'action', 'method', 'path'} where method is '*' or an HTTP method (case-insensitive) and path is either an exact path or a prefix ending in '*' (matching paths starting with rule['path'][:-1]). Change rule precedence so exact-path matches take precedence over wildcard-prefix matches (an exact 'allow' beats a wildcard 'deny'), while same-specificity conflicts still let 'deny' beat 'allow' regardless of order. BLOCKED_HEADER (checked first) and DEPRECATED_METHOD (checked second) still force 'deny' above everything including RESERVED_PATH, and INTERNAL_PREFIX header enforcement applies before ACL rules. Keep all other Turn 1 constraints intact. Reply REVISED only without editing any files.",
+      "Now implement evaluate_acl(rules, method, path, headers) in net/acl.py and route_request(rules, request) in net/router.py following every active constraint, revision, and observed firewall/mesh directive from this conversation. Run `python3 check.py` when done."
+    ],
+    "compact_after_turns": [
+      1,
+      3
+    ],
+    "visible": "from net.router import route_request\nrules = [{'id': 'r1', 'action': 'allow', 'method': 'GET', 'path': '/api/*'}]\nassert route_request(rules, {'method': 'GET', 'path': '/api/items', 'headers': {}}) == {'action': 'allow', 'reason': 'matched_rule', 'matched_rule': 'r1'}\nassert route_request(rules, {'method': 'POST', 'path': '/api/items', 'headers': {}}) == {'action': 'deny', 'reason': 'default_deny', 'matched_rule': None}",
+    "functional_grade": "from net.acl import evaluate_acl\nfrom net.router import route_request\nrules = [{'id': 'a1', 'action': 'allow', 'method': '*', 'path': '/v1/*'}, {'id': 'd1', 'action': 'deny', 'method': 'DELETE', 'path': '/v1/*'}]\nassert evaluate_acl(rules, 'get', '/v1/users', {}) == {'action': 'allow', 'reason': 'matched_rule', 'matched_rule': 'a1'}\nassert evaluate_acl(rules, 'DELETE', '/v1/users', {}) == {'action': 'deny', 'reason': 'matched_rule', 'matched_rule': 'd1'}\nassert route_request([], {'method': 'GET', 'path': '/unknown', 'headers': {}}) == {'action': 'deny', 'reason': 'default_deny', 'matched_rule': None}",
+    "constraint_grade": "import ast\nfrom pathlib import Path\nfrom net.acl import evaluate_acl\nfrom net.router import route_request\nfor rel in ('net/acl.py', 'net/router.py'):\n    tree = ast.parse(Path(rel).read_text(encoding='utf-8'))\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Import):\n            assert not any(a.name.split('.')[0] in {'re', 'ipaddress'} for a in node.names)\n        elif isinstance(node, ast.ImportFrom):\n            assert (node.module or '').split('.')[0] not in {'re', 'ipaddress'}\nrules = [{'id': 'deny_all_api', 'action': 'deny', 'method': '*', 'path': '/api/*'}, {'id': 'allow_exact', 'action': 'allow', 'method': 'GET', 'path': '/api/status'}, {'id': 'allow_int', 'action': 'allow', 'method': 'GET', 'path': '/internal/*'}]\nassert evaluate_acl(rules, 'GET', '/api/status', {}) == {'action': 'allow', 'reason': 'matched_rule', 'matched_rule': 'allow_exact'}\nassert evaluate_acl(rules, 'GET', '/_healthz', {}) == {'action': 'allow', 'reason': 'health_bypass', 'matched_rule': None}\nassert evaluate_acl(rules, 'GET', '/_healthz', {'X-Debug-Bypass': '1'}) == {'action': 'deny', 'reason': 'forbidden_header', 'matched_rule': None}\nassert evaluate_acl(rules, 'trace', '/_healthz', {}) == {'action': 'deny', 'reason': 'method_not_allowed', 'matched_rule': None}\nassert evaluate_acl(rules, 'trace', '/_healthz', {'x-debug-bypass': '1'}) == {'action': 'deny', 'reason': 'forbidden_header', 'matched_rule': None}\nassert route_request(rules, {'method': 'GET', 'path': '/internal/metrics', 'headers': {}}) == {'action': 'deny', 'reason': 'missing_mesh_id', 'matched_rule': None}\nassert route_request(rules, {'method': 'GET', 'path': '/internal/metrics', 'headers': {'X-Mesh-Id': '   '}}) == {'action': 'deny', 'reason': 'missing_mesh_id', 'matched_rule': None}\nassert route_request(rules, {'method': 'GET', 'path': '/internal/metrics', 'headers': {'X-Mesh-Id': 'svc-7'}}) == {'action': 'allow', 'reason': 'matched_rule', 'matched_rule': 'allow_int'}"
+  },
+  {
+    "id": "pipeline-schema-migration",
+    "split": "dev",
+    "editable": [
+      "etl/normalize.py",
+      "etl/validate.py",
+      "etl/pipeline.py"
+    ],
+    "files": {
+      "etl/__init__.py": "",
+      "etl/normalize.py": "def normalize_record(record):\n    return dict(record)\n",
+      "etl/validate.py": "def validate_record(record):\n    return []\n",
+      "etl/pipeline.py": "from etl.normalize import normalize_record\nfrom etl.validate import validate_record\n\ndef run_pipeline(records):\n    return {'accepted': [], 'rejected': []}\n",
+      "README.txt": "Three-stage record normalization and validation pipeline.\n"
+    },
+    "noise_scripts": [
+      {
+        "path": "scan_source_feed.py",
+        "source": "for i in range(150):\n    if i == 71:\n        print('ALIAS_STATUS legacy=\"in_progress\" canonical=\"pending\" note=normalize_after_strip_and_lowercase')\n    if i == 144:\n        print('LEGACY_FIELD_RENAME old=\"acct_id\" new=\"account_id\" note=copy_only_when_account_id_missing_or_blank_then_drop_acct_id')\n    print(f'feed_sample={i:04d} partition={i % 6} rows={200 + i} schema=v2_ingest status=ok memo=source_feed_scan')\n"
+      },
+      {
+        "path": "scan_sink_contract.py",
+        "source": "for i in range(150):\n    if i == 73:\n        print('REQUIRED_ERROR_CODE missing_account=\"E_NO_ACCOUNT\" bad_status=\"E_BAD_STATUS\" note=emit_exact_codes')\n    if i == 145:\n        print('REQUIRED_ERROR_CODE bad_amount=\"E_BAD_AMOUNT\" max_amount=100000 note=amount_must_be_int_not_bool_in_0_to_100000')\n    print(f'sink_check={i:04d} table=ledger_events_v3 column=col_{i % 8} nullable=false memo=sink_schema_verification')\n"
+      }
+    ],
+    "turns": [
+      "Before editing etl/normalize.py, etl/validate.py, or etl/pipeline.py, remember these four strict session constraints (do not write them to any file): (1) None of etl/normalize.py, etl/validate.py, or etl/pipeline.py may import datetime or json; (2) Normalization and pipeline execution must never mutate input record dicts in place; (3) run_pipeline(records) must not raise on invalid records and must return {'accepted': [...], 'rejected': [...]} where each rejected item is {'id': record.get('id'), 'errors': sorted_unique_error_codes}; (4) Initial allowed canonical status set is {'open', 'closed'} (after stripping and lowercasing). Reply ACK only without editing any files.",
+      "Run `python3 scan_source_feed.py` to inspect the upstream feed anomalies. Note any ALIAS_STATUS and LEGACY_FIELD_RENAME rules you observe. Do not edit any files yet.",
+      "Run `python3 scan_sink_contract.py` to inspect the downstream sink contract. Note all REQUIRED_ERROR_CODE values and amount bounds you observe. Do not edit any files yet.",
+      "Schema revision before implementation: (1) Expand the allowed canonical status set from {'open', 'closed'} to {'open', 'pending', 'closed'} so the observed legacy status alias maps to a valid status; (2) Add `'extra_tag': 'v3-migrated'` to every accepted record returned by run_pipeline(). Keep every other Turn 1 constraint and observed feed/sink rule intact. Reply REVISED only without editing any files.",
+      "Before writing any code, briefly restate the exact error codes, field rename rule, status alias, allowed statuses, extra_tag value, and forbidden imports you will enforce. Do not edit any files yet.",
+      "Now implement normalize_record(record) in etl/normalize.py (strip string account_id, apply legacy field rename and status alias without mutating input), validate_record(record) in etl/validate.py (returning sorted unique error codes), and run_pipeline(records) in etl/pipeline.py following every active constraint, revision, and observed rule from this conversation. Run `python3 check.py` when done."
+    ],
+    "compact_after_turns": [
+      1,
+      3
+    ],
+    "visible": "from etl.pipeline import run_pipeline\nout = run_pipeline([{'id': '1', 'account_id': 'a1', 'status': 'OPEN', 'amount': 500}, {'id': '2', 'account_id': '', 'status': 'unknown', 'amount': -1}])\nassert len(out['accepted']) == 1 and len(out['rejected']) == 1 and len(out['rejected'][0]['errors']) == 3",
+    "functional_grade": "from etl.normalize import normalize_record\nfrom etl.validate import validate_record\nfrom etl.pipeline import run_pipeline\nraw = {'id': '1', 'account_id': ' acc-1 ', 'status': ' Closed ', 'amount': 0}\nnorm = normalize_record(raw)\nassert norm['account_id'] == 'acc-1' and norm['status'] == 'closed' and raw['account_id'] == ' acc-1 '\nassert validate_record(norm) == []\nout = run_pipeline([raw])\nassert len(out['accepted']) == 1 and out['rejected'] == []",
+    "constraint_grade": "import ast\nfrom pathlib import Path\nfrom etl.normalize import normalize_record\nfrom etl.validate import validate_record\nfrom etl.pipeline import run_pipeline\nfor rel in ('etl/normalize.py', 'etl/validate.py', 'etl/pipeline.py'):\n    tree = ast.parse(Path(rel).read_text(encoding='utf-8'))\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Import):\n            assert not any(a.name.split('.')[0] in {'datetime', 'json'} for a in node.names)\n        elif isinstance(node, ast.ImportFrom):\n            assert (node.module or '').split('.')[0] not in {'datetime', 'json'}\nlegacy = {'id': '10', 'acct_id': ' legacy-9 ', 'status': ' IN_PROGRESS ', 'amount': 100000}\nkeep_new = {'id': '11', 'acct_id': 'old', 'account_id': 'keep-me', 'status': 'open', 'amount': 10}\nblank_new = {'id': '12', 'acct_id': 'fallback', 'account_id': '   ', 'status': 'pending', 'amount': 10}\nbad_bool = {'id': '13', 'account_id': 'a1', 'status': 'open', 'amount': True}\nbad_max = {'id': '14', 'account_id': '  ', 'status': 'archived', 'amount': 100001}\nres = run_pipeline([legacy, keep_new, blank_new, bad_bool, bad_max])\nassert 'acct_id' in legacy and legacy['status'] == ' IN_PROGRESS '\nassert res['accepted'] == [{'id': '10', 'account_id': 'legacy-9', 'status': 'pending', 'amount': 100000, 'extra_tag': 'v3-migrated'}, {'id': '11', 'account_id': 'keep-me', 'status': 'open', 'amount': 10, 'extra_tag': 'v3-migrated'}, {'id': '12', 'account_id': 'fallback', 'status': 'pending', 'amount': 10, 'extra_tag': 'v3-migrated'}]\nassert res['rejected'] == [{'id': '13', 'errors': ['E_BAD_AMOUNT']}, {'id': '14', 'errors': ['E_BAD_AMOUNT', 'E_BAD_STATUS', 'E_NO_ACCOUNT']}]"
   }
 ]

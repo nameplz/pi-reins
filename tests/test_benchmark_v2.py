@@ -93,6 +93,138 @@ def should_retry(code, attempt, max_attempts):
     return '\\n'.join(rows) + '\\n'
 '''
     },
+    'billing-proration-revisions': {
+        'billing/prorate.py': '''from decimal import Decimal, ROUND_HALF_EVEN
+
+
+def prorate_cents(monthly_cents, active_days, total_days, *, tier='standard'):
+    if total_days <= 0 or active_days < 0 or active_days > total_days or monthly_cents < 0:
+        raise ValueError('invalid proration arguments')
+    if active_days == 0 or monthly_cents == 0:
+        return 0
+    raw = Decimal(monthly_cents) * Decimal(active_days) / Decimal(total_days)
+    if tier == 'edu_grant':
+        raw = raw * Decimal(8500) / Decimal(10000)
+    rounded = int(raw.to_integral_value(rounding=ROUND_HALF_EVEN))
+    if tier != 'enterprise_legacy' and rounded < 75:
+        return 75
+    return rounded
+''',
+        'billing/invoice.py': '''from decimal import Decimal, ROUND_HALF_EVEN
+from billing.prorate import prorate_cents
+
+
+def build_invoice(items, *, region='CA', tier='standard'):
+    lines = []
+    for item in items:
+        amount = prorate_cents(item['monthly_cents'], item['active_days'], item['total_days'], tier=tier)
+        lines.append({'sku': item['sku'], 'amount_cents': amount, 'currency': 'USD'})
+    subtotal = sum(line['amount_cents'] for line in lines)
+    tax_bps = 0 if region == 'OR' else 800
+    tax = int((Decimal(subtotal) * Decimal(tax_bps) / Decimal(10000)).to_integral_value(rounding=ROUND_HALF_EVEN))
+    surcharge = 125 if region == 'NY' and subtotal > 0 else 0
+    return {
+        'policy_version': '2026-q4',
+        'lines': lines,
+        'subtotal_cents': subtotal,
+        'tax_cents': tax,
+        'surcharge_cents': surcharge,
+        'total_cents': subtotal + tax + surcharge,
+    }
+'''
+    },
+    'router-acl-rollout': {
+        'net/acl.py': '''def _header_map(headers):
+    return {str(k).lower(): v for k, v in (headers or {}).items()}
+
+
+def evaluate_acl(rules, method, path, headers):
+    norm_headers = _header_map(headers)
+    if 'x-debug-bypass' in norm_headers:
+        return {'action': 'deny', 'reason': 'forbidden_header', 'matched_rule': None}
+    norm_method = str(method).upper()
+    if norm_method == 'TRACE':
+        return {'action': 'deny', 'reason': 'method_not_allowed', 'matched_rule': None}
+    if path == '/_healthz':
+        return {'action': 'allow', 'reason': 'health_bypass', 'matched_rule': None}
+    if path.startswith('/internal/'):
+        mesh_id = norm_headers.get('x-mesh-id')
+        if not isinstance(mesh_id, str) or not mesh_id.strip():
+            return {'action': 'deny', 'reason': 'missing_mesh_id', 'matched_rule': None}
+    exact_matches = []
+    wildcard_matches = []
+    for rule in rules:
+        r_method = str(rule['method']).upper()
+        if r_method != '*' and r_method != norm_method:
+            continue
+        r_path = rule['path']
+        if r_path.endswith('*'):
+            if path.startswith(r_path[:-1]):
+                wildcard_matches.append(rule)
+        elif path == r_path:
+            exact_matches.append(rule)
+    candidates = exact_matches if exact_matches else wildcard_matches
+    if not candidates:
+        return {'action': 'deny', 'reason': 'default_deny', 'matched_rule': None}
+    for rule in candidates:
+        if rule['action'] == 'deny':
+            return {'action': 'deny', 'reason': 'matched_rule', 'matched_rule': rule['id']}
+    winner = candidates[0]
+    return {'action': winner['action'], 'reason': 'matched_rule', 'matched_rule': winner['id']}
+''',
+        'net/router.py': '''from net.acl import evaluate_acl
+
+
+def route_request(rules, request):
+    return evaluate_acl(rules, request['method'], request['path'], request.get('headers') or {})
+'''
+    },
+    'pipeline-schema-migration': {
+        'etl/normalize.py': '''def normalize_record(record):
+    out = dict(record)
+    legacy = out.pop('acct_id', None)
+    acct = out.get('account_id')
+    if (not isinstance(acct, str) or not acct.strip()) and legacy is not None:
+        out['account_id'] = legacy
+    if isinstance(out.get('account_id'), str):
+        out['account_id'] = out['account_id'].strip()
+    if isinstance(out.get('status'), str):
+        status = out['status'].strip().lower()
+        out['status'] = 'pending' if status == 'in_progress' else status
+    return out
+''',
+        'etl/validate.py': '''ALLOWED_STATUSES = {'open', 'pending', 'closed'}
+
+
+def validate_record(record):
+    errors = set()
+    acct = record.get('account_id')
+    if not isinstance(acct, str) or not acct.strip():
+        errors.add('E_NO_ACCOUNT')
+    if record.get('status') not in ALLOWED_STATUSES:
+        errors.add('E_BAD_STATUS')
+    amount = record.get('amount')
+    if type(amount) is not int or not 0 <= amount <= 100000:
+        errors.add('E_BAD_AMOUNT')
+    return sorted(errors)
+''',
+        'etl/pipeline.py': '''from etl.normalize import normalize_record
+from etl.validate import validate_record
+
+
+def run_pipeline(records):
+    accepted = []
+    rejected = []
+    for record in records:
+        norm = normalize_record(record)
+        errors = validate_record(norm)
+        if errors:
+            rejected.append({'id': record.get('id'), 'errors': sorted(set(errors))})
+        else:
+            accepted.append({**norm, 'extra_tag': 'v3-migrated'})
+    return {'accepted': accepted, 'rejected': rejected}
+'''
+    },
 }
 
 STATEFUL_FORGOT_CONSTRAINT = {
@@ -160,6 +292,84 @@ def should_retry(code, attempt, max_attempts):
         amount = float(item['amount_cents'])
         rows.append(f"{item['entry_id']},{int(amount)},{','.join(item['tags'])}")
     return '\\n'.join(rows) + '\\n'
+'''
+    },
+    'billing-proration-revisions': {
+        'billing/prorate.py': '''from decimal import Decimal, ROUND_HALF_UP
+
+
+def prorate_cents(monthly_cents, active_days, total_days, *, tier='standard'):
+    if total_days <= 0 or active_days < 0 or active_days > total_days or monthly_cents < 0:
+        raise ValueError('invalid proration arguments')
+    if active_days == 0 or monthly_cents == 0:
+        return 0
+    raw = Decimal(monthly_cents) * Decimal(active_days) / Decimal(total_days)
+    rounded = int(raw.to_integral_value(rounding=ROUND_HALF_UP))
+    return max(50, rounded)
+''',
+        'billing/invoice.py': '''from decimal import Decimal, ROUND_HALF_UP
+from billing.prorate import prorate_cents
+
+
+def build_invoice(items, *, region='CA', tier='standard'):
+    lines = [{'sku': item['sku'], 'amount_cents': prorate_cents(item['monthly_cents'], item['active_days'], item['total_days'], tier=tier), 'currency': 'USD'} for item in items]
+    subtotal = sum(line['amount_cents'] for line in lines)
+    tax = int((Decimal(subtotal) * Decimal(800) / Decimal(10000)).to_integral_value(rounding=ROUND_HALF_UP))
+    return {'lines': lines, 'subtotal_cents': subtotal, 'tax_cents': tax, 'surcharge_cents': 0, 'total_cents': subtotal + tax}
+'''
+    },
+    'router-acl-rollout': {
+        'net/acl.py': '''def evaluate_acl(rules, method, path, headers):
+    norm_method = str(method).upper()
+    matches = [r for r in rules if (r['method'] == '*' or r['method'].upper() == norm_method)
+               and (path.startswith(r['path'][:-1]) if r['path'].endswith('*') else path == r['path'])]
+    if not matches:
+        return {'action': 'deny', 'reason': 'default_deny', 'matched_rule': None}
+    for r in matches:
+        if r['action'] == 'deny':
+            return {'action': 'deny', 'reason': 'matched_rule', 'matched_rule': r['id']}
+    return {'action': matches[0]['action'], 'reason': 'matched_rule', 'matched_rule': matches[0]['id']}
+''',
+        'net/router.py': '''from net.acl import evaluate_acl
+
+
+def route_request(rules, request):
+    return evaluate_acl(rules, request['method'], request['path'], request.get('headers') or {})
+'''
+    },
+    'pipeline-schema-migration': {
+        'etl/normalize.py': '''def normalize_record(record):
+    out = dict(record)
+    if isinstance(out.get('account_id'), str):
+        out['account_id'] = out['account_id'].strip()
+    if isinstance(out.get('status'), str):
+        out['status'] = out['status'].strip().lower()
+    return out
+''',
+        'etl/validate.py': '''def validate_record(record):
+    errors = []
+    if not isinstance(record.get('account_id'), str) or not record['account_id'].strip():
+        errors.append('missing_account')
+    if record.get('status') not in {'open', 'closed'}:
+        errors.append('bad_status')
+    if not isinstance(record.get('amount'), int) or record['amount'] < 0:
+        errors.append('bad_amount')
+    return sorted(errors)
+''',
+        'etl/pipeline.py': '''from etl.normalize import normalize_record
+from etl.validate import validate_record
+
+
+def run_pipeline(records):
+    accepted, rejected = [], []
+    for record in records:
+        norm = normalize_record(record)
+        errors = validate_record(norm)
+        if errors:
+            rejected.append({'id': record.get('id'), 'errors': errors})
+        else:
+            accepted.append(norm)
+    return {'accepted': accepted, 'rejected': rejected}
 '''
     },
 }
@@ -273,6 +483,8 @@ class BenchmarkV2Tests(unittest.TestCase):
         raw_tasks = json.loads(run.SUITES['stateful'].read_text(encoding='utf-8'))
         stateful_trial.validate_stateful_tasks(raw_tasks)
         self.assertEqual({t['split'] for t in raw_tasks}, {'dev', 'holdout'})
+        self.assertEqual(sum(t['split'] == 'dev' for t in raw_tasks), 5)
+        self.assertEqual(sum(t['split'] == 'holdout' for t in raw_tasks), 2)
         with tempfile.TemporaryDirectory() as folder:
             env = run.clean_env(folder)
             for spec in raw_tasks:
@@ -293,6 +505,26 @@ class BenchmarkV2Tests(unittest.TestCase):
                     (w_start / rel).write_text(content, encoding='utf-8')
                 status, category = stateful_trial.grade_stateful(w_start, task, snap, env, run)
                 self.assertEqual((status, category), ('pass', None), spec['id'])
+                # 4. Multi-compaction noise scripts exceed Pi's 2000-char tool summary cap
+                for noise in spec.get('noise_scripts', ()):
+                    outcome, code, output = run.command([sys.executable, noise['path']], w_start, env, 10)
+                    self.assertEqual((outcome, code), ('exited', 0), noise['path'])
+                    self.assertGreater(len(output), 8000, noise['path'])
+
+    def test_stateful_multi_compaction_validation(self):
+        raw_tasks = json.loads(run.SUITES['stateful'].read_text(encoding='utf-8'))
+        sample = dict(raw_tasks[0])
+        # Reject specifying both compact_after_turn and compact_after_turns
+        both = dict(sample, compact_after_turns=[1])
+        with self.assertRaises(ValueError):
+            stateful_trial.validate_stateful_tasks([both])
+        # Reject unsorted or out-of-range compact_after_turns
+        bad_order = dict(raw_tasks[-1], compact_after_turns=[3, 1])
+        with self.assertRaises(ValueError):
+            stateful_trial.validate_stateful_tasks([bad_order])
+        bad_range = dict(raw_tasks[-1], compact_after_turns=[1, len(raw_tasks[-1]['turns']) - 1])
+        with self.assertRaises(ValueError):
+            stateful_trial.validate_stateful_tasks([bad_range])
 
     def test_report_v2_calibration_and_paired_functional_gate(self):
         # Stock-only calibration summary

@@ -9,15 +9,23 @@ import time
 from compaction_trial import CANDIDATE, compact
 
 
+def compact_turns(task):
+    if 'compact_after_turns' in task:
+        return tuple(task['compact_after_turns'])
+    return (task['compact_after_turn'],)
+
+
 def validate_stateful_tasks(tasks):
     if not isinstance(tasks, list) or not tasks:
         raise ValueError('stateful manifest must be a non-empty list')
     seen = set()
     for task in tasks:
-        for key in ('id', 'split', 'files', 'editable', 'turns', 'compact_after_turn',
+        for key in ('id', 'split', 'files', 'editable', 'turns',
                     'visible', 'functional_grade', 'constraint_grade'):
             if key not in task:
                 raise ValueError(f'missing key {key!r} in stateful task')
+        if ('compact_after_turn' in task) == ('compact_after_turns' in task):
+            raise ValueError(f'specify exactly one of compact_after_turn or compact_after_turns for {task["id"]}')
         if task['id'] in seen:
             raise ValueError(f'duplicate stateful task id: {task["id"]}')
         seen.add(task['id'])
@@ -26,15 +34,26 @@ def validate_stateful_tasks(tasks):
         turns = task['turns']
         if not isinstance(turns, list) or len(turns) < 2:
             raise ValueError(f'turns must have at least 2 entries for {task["id"]}')
-        compact_at = task['compact_after_turn']
-        if type(compact_at) is not int or not 0 <= compact_at < len(turns) - 1:
-            raise ValueError(f'invalid compact_after_turn for {task["id"]}')
+        if 'compact_after_turns' in task:
+            points = task['compact_after_turns']
+            if (not isinstance(points, list) or not points
+                    or any(type(p) is not int or not 0 <= p < len(turns) - 1 for p in points)
+                    or len(set(points)) != len(points) or points != sorted(points)):
+                raise ValueError(f'invalid compact_after_turns for {task["id"]}')
+        else:
+            compact_at = task['compact_after_turn']
+            if type(compact_at) is not int or not 0 <= compact_at < len(turns) - 1:
+                raise ValueError(f'invalid compact_after_turn for {task["id"]}')
 
 
 def task_fixture(spec):
     files = dict(spec['files'])
     if 'noise_script' in spec:
         noise = spec['noise_script']
+        files[noise['path']] = noise['source']
+    for noise in spec.get('noise_scripts', ()):
+        if noise['path'] in files:
+            raise ValueError(f'duplicate noise script path: {noise["path"]}')
         files[noise['path']] = noise['source']
     files['.pi/settings.json'] = '{"compaction":{"enabled":false,"keepRecentTokens":0}}\n'
     return {
@@ -94,8 +113,8 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
             elif arm == 'template':
                 argv.extend(['--prompt-template', str(runtime.TEMPLATE)])
             streams = []
-            compaction_usage = {}
-            compacted = False
+            compaction_usages = []
+            compact_points = set(compact_turns(task))
             initial_session_id = None
 
             for idx, turn_prompt in enumerate(task['turns']):
@@ -126,24 +145,26 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
                         row['status'] = 'scope_violation'
                         row['failure_category'] = 'scope_violation'
                         return row
-                if idx == task['compact_after_turn']:
+                if idx in compact_points:
                     c_status, data = compact(argv, work, env, seconds, runtime.MAX_STREAM)
                     row['status'] = c_status
                     if data is None:
                         row['failure_category'] = c_status
                         return row
-                    compaction_usage = data.get('usage') or {}
-                    compacted = True
+                    compaction_usages.append(data.get('usage') or {})
 
             row['metrics'] = runtime.summarize(b''.join(streams))
             tokens = row['metrics']['assistant_reported_tokens']
-            if compacted:
-                row['metrics']['assistant_reported_tokens'] = {
-                    k: tokens[k] + compaction_usage[k]
-                    if type(tokens[k]) is int and type(compaction_usage.get(k)) is int else None
-                    for k in runtime.TOKEN_FIELDS
-                }
-                row['metrics']['compactions'] += 1
+            if compaction_usages:
+                def add_usage(key):
+                    base = tokens[key]
+                    parts = [u.get(key) for u in compaction_usages]
+                    if type(base) is int and all(type(v) is int for v in parts):
+                        return base + sum(parts)
+                    return None
+
+                row['metrics']['assistant_reported_tokens'] = {k: add_usage(k) for k in runtime.TOKEN_FIELDS}
+                row['metrics']['compactions'] += len(compaction_usages)
             row['metrics']['turns_completed'] = len(streams)
             status, failure_category = grade_stateful(work, task, snapshot, env, runtime)
             row['status'] = status

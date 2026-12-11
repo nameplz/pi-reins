@@ -573,7 +573,11 @@ def main():
                                              for path in (external_trial.CONTRACT_CHECK, external_trial.DIFF_REVIEWER)}
                                             if external and not args.stock_only and candidate == 'contract_check' else None),
                   'source_commit': PROJECT_COMMIT if args.suite in PINNED_PROJECT_SUITES else None,
-                  'processes_per_run': {'recovery': 2, 'compaction': 3, 'stateful': 4}.get(args.suite, 1),
+                  'processes_per_run': (
+                      max(len(t['turns']) + len(stateful_trial.compact_turns(t)) for t in tasks)
+                      if args.suite == 'stateful'
+                      else {'recovery': 2, 'compaction': 3}.get(args.suite, 1)
+                  ),
                   'source_commits': ({t['id']: t['source_commit'] for t in tasks} if args.suite == 'upstream'
                                      else ({t['id']: t['source_commit'] for t in tasks} if external else None)),
                   'grade_mode': 'separate' if external else 'inline',
