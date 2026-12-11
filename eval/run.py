@@ -87,9 +87,10 @@ def events(raw):
 
 def summarize(raw):
     records = list(events(raw))
-    messages = [e['message'] for e in records
-                if e['type'] == 'message_end' and isinstance(e.get('message'), dict)
-                and e['message'].get('role') == 'assistant']
+    assistant = [(i, e['message']) for i, e in enumerate(records)
+                 if e['type'] == 'message_end' and isinstance(e.get('message'), dict)
+                 and e['message'].get('role') == 'assistant']
+    messages = [message for _, message in assistant]
     settled = next((e for e in reversed(records) if e['type'] == 'agent_settled'), {})
     last = messages[-1] if messages else {}
     failure = str(last.get('errorMessage') or '').lower()
@@ -100,7 +101,18 @@ def summarize(raw):
         ('connection', ('econn', 'fetch failed', 'network', 'socket', 'connection')),
         ('invalid_request', ('400', 'invalid_request')),
     ) if any(hint in failure for hint in hints)), None)
-    usage = [m.get('usage') or {} for m in messages]
+    usage = []
+    unmetered_retries = 0
+    for index, (event_index, message) in enumerate(assistant):
+        reported = message.get('usage') or {}
+        next_index = assistant[index + 1][0] if index + 1 < len(assistant) else event_index
+        if (message.get('stopReason') == 'error' and all(reported.get(k) in (None, 0) for k in TOKEN_FIELDS)
+                and any(e['type'] == 'auto_retry_start' for e in records[event_index + 1:next_index])):
+            # Pi can emit a synthetic zero-usage provider error before a successful retry.
+            # It is not a provider usage sample. Track the gap without discarding observed usage.
+            unmetered_retries += 1
+            continue
+        usage.append(reported)
     measured = bool(usage) and all(type(u.get('totalTokens')) is int and u['totalTokens'] > 0 for u in usage)
     tokens = {}
     for key in TOKEN_FIELDS:
@@ -133,6 +145,7 @@ def summarize(raw):
         'retries': sum(e['type'] == 'auto_retry_start' for e in records),
         'compactions': sum(e['type'] == 'compaction_start' for e in records),
         'assistant_reported_tokens': tokens,
+        'unmetered_assistant_retries': unmetered_retries,
     }
 
 
@@ -379,7 +392,7 @@ def main():
     parser.add_argument('--tbench-root', type=Path, help='directory of Terminal-Bench task folders for the tbench suite')
     parser.add_argument('--manifest', type=Path, help='optional custom manifest JSON for swebench, tbench, or stateful')
     parser.add_argument('--submission-dir', type=Path, help='empty directory for external task snapshots (graded separately)')
-    parser.add_argument('--candidate', choices=['template', 'compaction_hint', 'behavior_probe', 'diff_reviewer'], default='template',
+    parser.add_argument('--candidate', choices=['template', 'compaction_hint', 'behavior_probe', 'diff_reviewer', 'contract_check'], default='template',
                         help='candidate arm when not using --stock-only')
     parser.add_argument('--external-evidence', type=Path, help='matched independent stock failures for a gated external dev comparison')
     parser.add_argument('--split', choices=['dev', 'holdout'], default='dev')
@@ -397,10 +410,10 @@ def main():
         parser.error('--upstream-root is required for the upstream suite')
     external = args.suite in ('swebench', 'tbench')
     if external and (args.split != 'dev' or (args.stock_only and args.repeats != 1)
-                     or (not args.stock_only and (args.suite != 'swebench' or args.candidate not in ('behavior_probe', 'diff_reviewer')
+                     or (not args.stock_only and (args.suite != 'swebench' or args.candidate not in ('behavior_probe', 'diff_reviewer', 'contract_check')
                                                   or args.repeats != 2 or args.external_evidence is None))):
         parser.error('external runs require stock dev calibration or a gated two-repeat SWE-bench dev pair')
-    if not external and args.candidate in ('behavior_probe', 'diff_reviewer'):
+    if not external and args.candidate in ('behavior_probe', 'diff_reviewer', 'contract_check'):
         parser.error('this candidate is gated to the external dev experiment')
     if external and (args.submission_dir is None or not args.submission_dir.is_dir()
                      or args.submission_dir.is_symlink() or any(args.submission_dir.iterdir())):
@@ -466,9 +479,11 @@ def main():
     if external and not args.stock_only:
         try:
             evidence = json.loads(args.external_evidence.read_bytes())
-            validate = (external_trial.validate_reviewer_plan if args.candidate == 'diff_reviewer'
-                        else external_trial.validate_pair_plan)
-            validate(tasks, evidence, args.model, args.thinking, args.seconds)
+            if args.candidate == 'behavior_probe':
+                external_trial.validate_pair_plan(tasks, evidence, args.model, args.thinking, args.seconds)
+            else:
+                external_trial.validate_reviewer_plan(tasks, evidence, args.model, args.thinking, args.seconds,
+                                                      require_pytest=args.candidate == 'diff_reviewer')
         except (OSError, ValueError, KeyError, TypeError):
             parser.error('the targeted external task must reproduce the same independent functional failure twice')
     if args.suite == 'recovery':
@@ -554,6 +569,9 @@ def main():
                                            if external and not args.stock_only and candidate == 'behavior_probe' else None),
                   'diff_reviewer_sha256': (external_trial.sha256(external_trial.DIFF_REVIEWER)
                                            if external and not args.stock_only and candidate == 'diff_reviewer' else None),
+                  'contract_check_sha256': ({path.name: external_trial.sha256(path)
+                                             for path in (external_trial.CONTRACT_CHECK, external_trial.DIFF_REVIEWER)}
+                                            if external and not args.stock_only and candidate == 'contract_check' else None),
                   'source_commit': PROJECT_COMMIT if args.suite in PINNED_PROJECT_SUITES else None,
                   'processes_per_run': {'recovery': 2, 'compaction': 3, 'stateful': 4}.get(args.suite, 1),
                   'source_commits': ({t['id']: t['source_commit'] for t in tasks} if args.suite == 'upstream'
@@ -572,7 +590,8 @@ def main():
                     row = external_trial.run_submission(pi, agent, args.model, args.thinking, args.seconds,
                                                         task, arm, repetition, scratch, env, archive_root,
                                                         args.submission_dir, args.suite, sys.modules[__name__],
-                                                        review_experiment=candidate == 'diff_reviewer' and not args.stock_only)
+                                                        session_candidate=(candidate if not args.stock_only and candidate in
+                                                                           ('diff_reviewer', 'contract_check') else None))
                 elif args.suite == 'stateful':
                     row = stateful_trial.run_stateful_trial(
                         pi, agent, args.model, args.thinking, args.seconds, task, arm,

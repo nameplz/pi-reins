@@ -148,6 +148,20 @@ class EvalTests(unittest.TestCase):
         self.assertEqual(summary['tool_calls'], 1)
         self.assertEqual(summary['visible_check_non_error_exact'], 1)
 
+    def test_retried_provider_error_does_not_discard_usage_or_hide_missing_success_usage(self):
+        usage = {'input': 8, 'output': 2, 'cacheRead': 0, 'cacheWrite': 0, 'totalTokens': 10}
+        final = {'role': 'assistant', 'usage': usage, 'stopReason': 'stop'}
+        error = {'role': 'assistant', 'usage': dict.fromkeys(usage, 0), 'stopReason': 'error'}
+        for retried, end_usage, expected, gaps in ((True, usage, 10, 1), (False, usage, None, 0), (True, {}, None, 1)):
+            records = [{'type': 'session'}, {'type': 'message_end', 'message': error}]
+            if retried:
+                records.append({'type': 'auto_retry_start'})
+            records.extend([{'type': 'message_end', 'message': dict(final, usage=end_usage)},
+                            {'type': 'agent_settled', 'aborted': False}])
+            summary = run.summarize(stream(*records))
+            self.assertEqual(summary['assistant_reported_tokens']['totalTokens'], expected)
+            self.assertEqual(summary['unmetered_assistant_retries'], gaps)
+
     def test_missing_usage_and_failed_completion_are_not_success(self):
         for stop, aborted in [('toolUse', False), ('error', False), ('stop', True)]:
             data = stream({'type': 'session'},

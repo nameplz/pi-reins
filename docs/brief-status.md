@@ -11,7 +11,11 @@ The public package is an experimental release, not a demonstrated adaptive impro
 | Distribution, docs and licensing | [README](../README.md), [release procedures and checks](release.md), [MIT](../LICENSE), [NOTICE](../NOTICE.md). GitHub `v0.1.0` install, update, pinned rollback, disable, and removal were tested. | npm remains private; no new public release is requested by the latest experiments. |
 | Subscription compatibility | Pi's official interactive OpenAI OAuth, model selection, tool-assisted inference, logout; separate clean public catalog test. No Codex CLI or independent OAuth client. | Natural token renewal needs observation when legitimately due. No forced expiry, token copying, or unofficial provider APIs. |
 
-## Latest closeout: v2 diff reviewer
+## Round 3: independent contract check (live comparison pending)
+
+[Offline diagnosis and implementation](contract-check-experiment.md) distinguish narrow tests from independent checks of public behavior. Loopback validation passed, including the retry-token accounting repair. The live Dev comparison requires a fresh interactive login; no Live Round 3 trial ran and there is no new adoption result.
+
+## Previous closeout: v2 diff reviewer
 
 All three new Xarray tasks failed stock screening and confirmation. The selected Xarray and Pytest tasks then yielded 0/4 passes for stock and 0/4 for the fresh-context reviewer. The reviewer ran once in each treatment trial, but there were no paired wins and no demonstrated adaptive gain. [The dev gate stopped the experiment](diff-reviewer-experiment.md) before holdout or release. The master brief remains incomplete.
 

@@ -53,7 +53,7 @@ def main():
                 continue
             task = by_id[row['task']]
             ident = task['id']
-            supported = [('stock',), ('stock', 'behavior_probe'), ('stock', 'diff_reviewer')]
+            supported = [('stock',), ('stock', 'behavior_probe'), ('stock', 'diff_reviewer'), ('stock', 'contract_check')]
             arms = tuple(header.get('arms', ('stock',)))
             if (arms not in supported or row['arm'] not in arms or type(row['repetition']) is not int
                     or not 1 <= row['repetition'] <= (2 if len(arms) == 2 else 1)):

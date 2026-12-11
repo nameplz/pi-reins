@@ -217,6 +217,18 @@ def behavior_probe(root, pi):
     print('PASS: explicit behavior probe activates only for an order-sensitive prompt')
 
 
+def retry_reported_usage(root, pi):
+    with model_stub(lambda _body, n: ({}, 503) if n == 1 else text_reply('Recovered.')) as (url, requests):
+        cli, work, env = context(root, url, pi)
+        # pi-ai may retry HTTP calls below Pi's events; a Pi-level retry is observable separately.
+        records = run(cli, work, env, '--mode', 'json', 'Recover from a transient response.')
+        metrics = runner.summarize(('\n'.join(map(json.dumps, records)) + '\n').encode())
+        assert len(requests) == 2 and metrics['complete'], metrics
+        assert metrics['retries'] == metrics['unmetered_assistant_retries'] == 1, metrics
+        assert metrics['assistant_reported_tokens']['totalTokens'] == 43, metrics
+    print('PASS: a retried provider error preserves the subsequent reported tokens')
+
+
 def fresh_diff_reviewer(root, pi, *, changed):
     prompt = 'Update the public behavior while preserving compatibility.'
     reviewer_calls = []
@@ -249,7 +261,7 @@ def fresh_diff_reviewer(root, pi, *, changed):
         scratch.mkdir()
         subs.mkdir()
         row = run_submission(pi, Path(cli[2]), 'runtime/stub', 'off', 25, task, 'diff_reviewer', 1,
-                             scratch, env, root, subs, 'swebench', runner, review_experiment=True)
+                             scratch, env, root, subs, 'swebench', runner, session_candidate='diff_reviewer')
         assert row['status'] == 'submitted', row
         assert len(reviewer_calls) == int(changed), row
         assert len(agent_calls) == (4 if changed else 1), row
@@ -257,6 +269,31 @@ def fresh_diff_reviewer(root, pi, *, changed):
         assert row['metrics']['diff_reviewer_reported_tokens']['totalTokens'] == (43 if changed else 0), row
         assert row['metrics']['assistant_reported_tokens']['totalTokens'] == (215 if changed else 43), row
     print(f'PASS: clean skip or fresh reviewer with hard one-attempt cap (changed={changed})')
+
+
+def contract_check(root, pi, filename):
+    def route(body, n):
+        if n == 1 and filename:
+            return tool_reply('write', {'path': filename, 'content': 'VALUE = 2\n'}, 'first')
+        if n == 3:
+            assert 'small executable counterexample' in json.dumps(body['messages'])
+            return tool_reply('write', {'path': 'module.py', 'content': 'VALUE = 3\n'}, 'second')
+        return text_reply('Finished.')
+
+    with model_stub(route) as (url, requests):
+        cli, project, env = context(root, url, pi)
+        (project / 'module.py').write_text('VALUE = 1\n')
+        archive = root / 'example.tar'
+        task = {'id': 'example', 'archive': archive.name, 'archive_sha256': pack(project, archive), 'prompt': 'Update the code.'}
+        scratch, subs = root / 'scratch', root / 'submissions'
+        scratch.mkdir()
+        subs.mkdir()
+        row = run_submission(pi, Path(cli[2]), 'runtime/stub', 'off', 25, task, 'contract_check', 1,
+                             scratch, env, root, subs, 'swebench', runner, session_candidate='contract_check')
+        assert row['status'] == 'submitted', row
+        assert row['metrics']['contract_check_attempts'] == int(filename == 'module.py'), row
+        assert len(requests) == {None: 1, 'test_example.py': 2, 'module.py': 4}[filename], row
+    print(f'PASS: counterexample checkpoint respects file scope and one-attempt cap (path={filename})')
 
 
 def main():
@@ -275,8 +312,11 @@ def main():
             graded_trial(root / f'graded-{arm}', pi, arm)
         graded_trial(root / 'graded-incorrect', pi, 'stock', correct=False)
         behavior_probe(root / 'behavior-probe', pi)
+        retry_reported_usage(root / 'retry-usage', pi)
         fresh_diff_reviewer(root / 'review-clean', pi, changed=False)
         fresh_diff_reviewer(root / 'review-changed', pi, changed=True)
+        for n, filename in enumerate((None, 'test_example.py', 'module.py')):
+            contract_check(root / f'contract-{n}', pi, filename)
     print('PASS: full compaction runner accepts the correct value and rejects a distractor despite a visible check marker')
     print('PASS: opt-in hint only on a resumed request after long tool output was compacted')
     print('PASS: 3/3 hard-killed Pi parents did not stop a live child; reopened context lacked its late result')

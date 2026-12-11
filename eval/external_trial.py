@@ -14,11 +14,13 @@ MAX_MEMBERS = 30000
 BEHAVIOR_PROBE = Path(__file__).resolve().parent / 'candidates/behavior-probe.ts'
 DIFF_REVIEWER = Path(__file__).resolve().parent / 'candidates/diff-reviewer.ts'
 REVIEW_KIND = 'reins-diff-reviewer'
+CONTRACT_CHECK = Path(__file__).resolve().parent / 'candidates/contract-check.ts'
+CONTRACT_KIND = 'reins-contract-check'
 
 
-def validate_reviewer_plan(tasks, evidence, model, thinking, seconds):
-    if not 2 <= len(tasks) <= 3 or not any(t['id'] == 'pytest-dev__pytest-10356' for t in tasks):
-        raise ValueError('review pairs require two or three tasks including Pytest')
+def validate_reviewer_plan(tasks, evidence, model, thinking, seconds, *, require_pytest=True):
+    if not 2 <= len(tasks) <= 3 or (require_pytest and not any(t['id'] == 'pytest-dev__pytest-10356' for t in tasks)):
+        raise ValueError('pairs require two or three reproduced failures (including Pytest for the diff review)')
     for task in tasks:
         expected = (task['archive_sha256'], hashlib.sha256(task['prompt'].encode()).hexdigest(), model, thinking, seconds)
         rows = [r for r in evidence if r['task'] == task['id']]
@@ -31,9 +33,16 @@ def validate_reviewer_plan(tasks, evidence, model, thinking, seconds):
                 raise ValueError('unmatched reproduced failure')
 
 
+def intervention_attempts(entries, kind):
+    attempts = sum(e.get('type') == 'custom' and e.get('customType') == kind for e in entries)
+    if attempts > 1:
+        raise ValueError('intervention exceeded its one-attempt limit')
+    return attempts
+
+
 def merge_review_usage(metrics, raw, token_fields):
     entries = [json.loads(line) for line in raw.split(b'\n') if line]
-    attempts = sum(e.get('type') == 'custom' and e.get('customType') == REVIEW_KIND for e in entries)
+    attempts = intervention_attempts(entries, REVIEW_KIND)
     records = [e.get('usage') or {} for e in entries if e.get('type') == 'usage' and e.get('kind') == REVIEW_KIND]
     if attempts > 1 or len(records) > attempts:
         raise ValueError('diff reviewer exceeded its one-attempt limit')
@@ -162,15 +171,15 @@ def pack(work, archive, *, allow_git=False):
 
 
 def run_submission(pi, agent, model, thinking, seconds, task, arm, repetition, scratch, env,
-                   archive_root, submission_dir, suite, runtime, *, review_experiment=False):
+                   archive_root, submission_dir, suite, runtime, *, session_candidate=None):
     start = time.monotonic()
     row = {'task': task['id'], 'track': suite, 'arm': arm, 'repetition': repetition,
            'status': 'fixture_invalid', 'failure_category': 'fixture_invalid', 'pi_exit_code': None, 'metrics': None}
     try:
         with tempfile.TemporaryDirectory(dir=scratch) as folder:
             root = Path(folder)
-            work = root / 'work' if review_experiment else root
-            if review_experiment:
+            work = root / 'work' if session_candidate else root
+            if session_candidate:
                 work.mkdir()
             session = root / 'trial.jsonl'
             archive = archive_root / task['archive']
@@ -180,13 +189,15 @@ def run_submission(pi, agent, model, thinking, seconds, task, arm, repetition, s
             unpack(archive, work, allow_git=allow_git)
             row['status'] = row['failure_category'] = 'pi_failed'
             flags = list(runtime.CLEAN_FLAGS)
-            if review_experiment:
+            if session_candidate:
                 flags.remove('--no-session')
                 flags.extend(['--session', str(session)])
             if arm == 'behavior_probe':
                 flags.extend(['--extension', str(BEHAVIOR_PROBE)])
             elif arm == 'diff_reviewer':
                 flags.extend(['--extension', str(DIFF_REVIEWER)])
+            elif arm == 'contract_check':
+                flags.extend(['--extension', str(CONTRACT_CHECK)])
             argv = [pi, '--agent-dir', str(agent), *flags, '--no-approve', '--mode', 'json',
                     '--tools', 'read,bash,edit,write', '--model', model, '--thinking', thinking, '--', task['prompt']]
             status, code, stream = runtime.command(argv, work, env, seconds)
@@ -197,8 +208,11 @@ def run_submission(pi, agent, model, thinking, seconds, task, arm, repetition, s
             row['metrics'] = runtime.summarize(stream)
             if code or not row['metrics']['complete']:
                 return row
-            if review_experiment:
+            if session_candidate == 'diff_reviewer':
                 merge_review_usage(row['metrics'], session.read_bytes(), runtime.TOKEN_FIELDS)
+            elif session_candidate == 'contract_check':
+                entries = [json.loads(line) for line in session.read_bytes().split(b'\n') if line]
+                row['metrics']['contract_check_attempts'] = intervention_attempts(entries, CONTRACT_KIND)
             row['status'] = row['failure_category'] = 'submission_invalid'
             filename = f'{task["id"]}-{repetition}-{arm}.tar'
             digest = pack(work, submission_dir / filename, allow_git=allow_git)

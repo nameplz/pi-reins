@@ -14,7 +14,7 @@ const TEXT = new Set([".py", ".pyi", ".js", ".ts", ".toml", ".ini", ".cfg", ".js
 const SKIP = new Set(["__pycache__", "node_modules", "build", "dist", "venv"]);
 const SENSITIVE = /(?:secret|credential|token|password|auth\.json|private[-_]?key)/i;
 
-async function snapshot(root: string) {
+export async function snapshot(root: string) {
 	const files = new Map<string, Buffer>();
 	let bytes = 0;
 	let entries = 0;

@@ -61,7 +61,7 @@ def report(records):
         raise ValueError('invalid task ID list')
     enabled_arms = tuple(header.get('arms', ARMS))
     if enabled_arms not in (ARMS, ('stock',), ('stock', 'compaction_hint'), ('stock', 'behavior_probe'),
-                            ('stock', 'diff_reviewer')):
+                            ('stock', 'diff_reviewer'), ('stock', 'contract_check')):
         raise ValueError('unsupported experiment arms')
     pairs = {(task, n): {} for task in task_ids for n in range(1, repetitions + 1)}
     for row in runs:
