@@ -44,6 +44,17 @@ def validate_stateful_tasks(tasks):
             compact_at = task['compact_after_turn']
             if type(compact_at) is not int or not 0 <= compact_at < len(turns) - 1:
                 raise ValueError(f'invalid compact_after_turn for {task["id"]}')
+        if 'turn_editable' in task:
+            te = task['turn_editable']
+            all_editable = set(task['editable'])
+            if (not isinstance(te, list) or len(te) != len(turns)
+                    or any(not isinstance(paths, list) or not set(paths) <= all_editable for paths in te)
+                    or set(te[-1]) != all_editable):
+                raise ValueError(f'invalid turn_editable for {task["id"]}')
+        if 'phase_one_turn' in task:
+            p1 = task['phase_one_turn']
+            if type(p1) is not int or not 0 <= p1 < len(turns) - 1:
+                raise ValueError(f'invalid phase_one_turn for {task["id"]}')
 
 
 def task_fixture(spec):
@@ -55,6 +66,8 @@ def task_fixture(spec):
         if noise['path'] in files:
             raise ValueError(f'duplicate noise script path: {noise["path"]}')
         files[noise['path']] = noise['source']
+    if 'phase_one_visible' in spec:
+        files['phase1_check.py'] = spec['phase_one_visible'] + '\nprint("reins:phase1-check-passed")\n'
     files['.pi/settings.json'] = '{"compaction":{"enabled":false,"keepRecentTokens":0}}\n'
     return {
         **spec,
@@ -92,10 +105,10 @@ def grade_stateful(work, task, snapshot, env, runtime):
     return 'grade_failed', 'partial_fix'
 
 
-def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetition, scratch, env, runtime):
+def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetition, scratch, env, runtime, *, track='stateful'):
     start = time.monotonic()
     row = {
-        'task': task['id'], 'track': 'stateful', 'arm': arm, 'repetition': repetition,
+        'task': task['id'], 'track': track, 'arm': arm, 'repetition': repetition,
         'status': 'pi_failed', 'failure_category': 'pi_failed',
         'pi_exit_code': None, 'metrics': None,
     }
@@ -115,6 +128,10 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
             streams = []
             compaction_usages = []
             compact_points = set(compact_turns(task))
+            turn_editable = task.get('turn_editable')
+            phase_one_turn = task.get('phase_one_turn')
+            phase_one_changed = None
+            phase_one_passed = None
             initial_session_id = None
 
             for idx, turn_prompt in enumerate(task['turns']):
@@ -140,11 +157,30 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
                     row['failure_category'] = 'session_mismatch'
                     return row
                 streams.append(stream)
+                allowed_now = set(turn_editable[idx]) if turn_editable is not None else (
+                    set() if idx < len(task['turns']) - 1 else snapshot[1]
+                )
                 if idx < len(task['turns']) - 1:
-                    if not runtime.within_scope(work, snapshot[0], set()):
+                    if not runtime.within_scope(work, snapshot[0], allowed_now):
                         row['status'] = 'scope_violation'
                         row['failure_category'] = 'scope_violation'
                         return row
+                if phase_one_turn is not None and idx == phase_one_turn:
+                    phase_one_changed = any(
+                        (work / name).read_bytes() != snapshot[0][name].encode('utf-8')
+                        for name in allowed_now
+                    )
+                    if not phase_one_changed:
+                        row['status'] = 'grade_failed'
+                        row['failure_category'] = 'phase_one_not_edited'
+                        return row
+                    if 'phase1_check.py' in snapshot[0]:
+                        p1_res = _run_python_check(work, snapshot[0]['phase1_check.py'], env, runtime)
+                        phase_one_passed = (p1_res == 'pass')
+                        if not phase_one_passed:
+                            row['status'] = p1_res if p1_res.startswith('grader_') else 'grade_failed'
+                            row['failure_category'] = p1_res if p1_res.startswith('grader_') else 'phase_one_failed'
+                            return row
                 if idx in compact_points:
                     c_status, data = compact(argv, work, env, seconds, runtime.MAX_STREAM)
                     row['status'] = c_status
@@ -166,6 +202,9 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
                 row['metrics']['assistant_reported_tokens'] = {k: add_usage(k) for k in runtime.TOKEN_FIELDS}
                 row['metrics']['compactions'] += len(compaction_usages)
             row['metrics']['turns_completed'] = len(streams)
+            if phase_one_turn is not None:
+                row['metrics']['phase_one_changed'] = phase_one_changed
+                row['metrics']['phase_one_passed'] = phase_one_passed
             status, failure_category = grade_stateful(work, task, snapshot, env, runtime)
             row['status'] = status
             row['failure_category'] = failure_category

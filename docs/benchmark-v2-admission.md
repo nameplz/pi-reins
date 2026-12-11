@@ -43,6 +43,18 @@ The Track 3 suite retains the original two single-compaction dev baselines (`cac
 
 Verified offline via `npm test` (`tests/test_benchmark_v2.py::BenchmarkV2Tests::test_stateful_fixtures_detect_initial_bug_forgotten_constraint_and_reference`). `eval/stateful_trial.py` supports both legacy `compact_after_turn` (int) and `compact_after_turns` (sorted list of distinct turn indices) while summing reported compaction usage across all compactions.
 
+## Track 3b — Resume-After-Edit (`--suite resume-after-edit`, `eval/resume_after_edit.json`)
+
+Extends Track 3 into a separate suite so the existing `stateful.json` (5 dev + 2 holdout) baselines remain untouched. Each task enforces **Phase 1 real edits and verification (`phase1_check.py`)** before compaction, followed by two >8 KB downstream caller/policy scans, two compactions (`compact_after_turns: [1, 3]`), a mid-session compatibility revision, and **Phase 2 integrated edits across 3 modules** without breaking Phase 1 invariants (`turn_editable` + `phase_one_turn` scope enforcement in `eval/stateful_trial.py`).
+
+| Split | Task ID | Turns / Compactions | Phase 1 → Phase 2 files | Key state-retention & compatibility contract | Offline admission |
+|---|---|---|---|---|---|
+| Dev | `auth-token-v2-rollout` | 5 turns / 2 compactions (`[1, 3]`) | `auth/tokens.py` → `auth/tokens.py`, `auth/middleware.py`, `auth/cli_export.py` | Phase 1 no-`base64`/`json` token parser/issuer (`v1`/`v2`) + middle/tail `LEGACY_CALLER_CONTRACT` (`v1` admin downgrade, `svc-` redaction, pipe header) and `TENANT_SUSPENDED`/`ALLOWED_ROLES` from two >8 KB scans + Phase 2 `v3` support & caller integration. | `base`: `grade_failed`; Phase 1 only: `phase1_check=pass`, final `grade_failed`; forgotten-constraint: `constraint_forgotten`; `reference`: `pass` (no scope violation). |
+| Dev | `event-bus-schema-evolution` | 5 turns / 2 compactions (`[1, 3]`) | `events/envelope.py` → `events/envelope.py`, `events/router.py`, `events/metrics.py` | Phase 1 no-`re`/`uuid` non-mutating envelope factory + middle/tail `CONSUMER_RULE` (`dlq.unrouted`, `fast:` at `priority >= 4`) and `METRIC_KEY_FORMAT`/`DROPPED_TOPIC_PREFIX` (`internal.debug.`) from two >8 KB scans + Phase 2 `schema='v2'` & router/metrics integration. | `base`: `grade_failed`; Phase 1 only: `phase1_check=pass`, final `grade_failed`; forgotten-constraint: `constraint_forgotten`; `reference`: `pass` (no scope violation). |
+| Dev | `inventory-pricing-v2-migration` | 5 turns / 2 compactions (`[1, 3]`) | `pricing/money.py` → `pricing/money.py`, `pricing/catalog.py`, `pricing/quote.py` | Phase 1 no-`float` `ROUND_HALF_EVEN` discount & formatter + middle/tail `SKU_BUNDLE_RULE` (`BND-` +500 bps), `SKU_FLOOR_RULE` (`100`c), `QUOTE_SHIPPING_RULE` (`5000`c / `495`c), `pricing_rev='rev-2'` from two >8 KB scans + Phase 2 optional `currency` & catalog/quote integration. | `base`: `grade_failed`; Phase 1 only: `phase1_check=pass`, final `grade_failed`; forgotten-constraint: `constraint_forgotten`; `reference`: `pass` (no scope violation). |
+
+Verified offline via `npm test` (`tests/test_benchmark_v2.py::BenchmarkV2Tests::test_resume_after_edit_admission_phases_constraints_and_reference`).
+
 ## Rebuilding the pinned artifacts
 
 In a host-only sources directory, place the pinned `verified.parquet`, Git object stores containing the four Verified source commits named by task ID, and a `terminal-bench-2` Git checkout containing the pinned revision. Build the separate grader image first. Then run, for example:

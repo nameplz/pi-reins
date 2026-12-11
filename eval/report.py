@@ -8,7 +8,7 @@ from pathlib import Path
 from statistics import median
 
 ARMS = ('stock', 'template')
-V2_SUITES = ('swebench', 'tbench', 'stateful')
+V2_SUITES = ('swebench', 'tbench', 'stateful', 'resume-after-edit')
 FUNCTIONAL_FAILURES = {'localization_miss', 'regression_introduced', 'partial_fix',
                        'constraint_forgotten', 'test_failed'}
 STATUSES = ('pass', 'grade_failed', 'scope_violation')

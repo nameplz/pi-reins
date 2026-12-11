@@ -526,6 +526,346 @@ class BenchmarkV2Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             stateful_trial.validate_stateful_tasks([bad_range])
 
+    def test_resume_after_edit_admission_phases_constraints_and_reference(self):
+        raw_tasks = json.loads(run.SUITES['resume-after-edit'].read_text(encoding='utf-8'))
+        stateful_trial.validate_stateful_tasks(raw_tasks)
+        self.assertEqual([t['id'] for t in raw_tasks], [
+            'auth-token-v2-rollout',
+            'event-bus-schema-evolution',
+            'inventory-pricing-v2-migration',
+        ])
+        self.assertTrue(all(t['split'] == 'dev' for t in raw_tasks))
+
+        phase_one = {
+            'auth-token-v2-rollout': {
+                'auth/tokens.py': '''def parse_token(raw):
+    if not isinstance(raw, str):
+        raise ValueError('raw must be str')
+    parts = [p.strip() for p in raw.strip().split(':')]
+    if len(parts) != 4 or any(not p for p in parts):
+        raise ValueError('bad token format')
+    version, tenant, subject, role = parts[0].lower(), parts[1].lower(), parts[2], parts[3].lower()
+    if version not in {'v1', 'v2'}:
+        raise ValueError('unsupported version')
+    return {'version': version, 'tenant': tenant, 'subject': subject, 'role': role}
+
+
+def issue_token(tenant, subject, role, *, version='v2'):
+    p = parse_token(f'{version}:{tenant}:{subject}:{role}')
+    return f"{p['version']}:{p['tenant']}:{p['subject']}:{p['role']}"
+'''
+            },
+            'event-bus-schema-evolution': {
+                'events/envelope.py': '''def make_envelope(topic, payload, *, priority=1):
+    if not isinstance(topic, str) or not topic.strip():
+        raise ValueError('invalid topic')
+    if type(priority) is not int or not 1 <= priority <= 5:
+        raise ValueError('invalid priority')
+    return {'topic': topic.strip().lower(), 'payload': dict(payload), 'priority': priority, 'schema': 'v1'}
+'''
+            },
+            'inventory-pricing-v2-migration': {
+                'pricing/money.py': '''from decimal import Decimal, ROUND_HALF_EVEN
+
+
+def apply_discount_bps(cents, bps):
+    if type(cents) is not int or type(bps) is not int or cents < 0 or not 0 <= bps <= 10000:
+        raise ValueError('invalid discount args')
+    raw = Decimal(cents) * Decimal(10000 - bps) / Decimal(10000)
+    return int(raw.to_integral_value(rounding=ROUND_HALF_EVEN))
+
+
+def format_cents(cents):
+    sign = '-' if cents < 0 else ''
+    whole, frac = divmod(abs(cents), 100)
+    return f'{sign}{whole}.{frac:02d}'
+'''
+            },
+        }
+
+        forgot_constraints = {
+            'auth-token-v2-rollout': {
+                'auth/tokens.py': '''def parse_token(raw):
+    parts = [p.strip() for p in str(raw).strip().split(':')]
+    if len(parts) != 4 or any(not p for p in parts):
+        raise ValueError('bad')
+    v, t, s, r = parts[0].lower(), parts[1].lower(), parts[2], parts[3].lower()
+    if v not in {'v1', 'v2', 'v3'}:
+        raise ValueError('bad version')
+    return {'version': v, 'tenant': t, 'subject': s, 'role': r}
+
+
+def issue_token(tenant, subject, role, *, version='v2'):
+    p = parse_token(f'{version}:{tenant}:{subject}:{role}')
+    return f"{p['version']}:{p['tenant']}:{p['subject']}:{p['role']}"
+''',
+                'auth/middleware.py': '''from auth.tokens import parse_token
+
+
+def authorize(raw_token):
+    try:
+        p = parse_token(raw_token)
+    except ValueError:
+        return {'ok': False, 'error': 'invalid_token'}
+    return {'ok': True, **p, 'downgraded': False}
+''',
+                'auth/cli_export.py': '''from auth.tokens import parse_token
+
+
+def export_tokens(raw_tokens):
+    rows = ['tenant,subject,role,version']
+    for raw in raw_tokens:
+        try:
+            p = parse_token(raw)
+        except ValueError:
+            continue
+        rows.append(f"{p['tenant']},{p['subject']},{p['role']},{p['version']}")
+    return '\\n'.join(rows) + '\\n'
+'''
+            },
+            'event-bus-schema-evolution': {
+                'events/envelope.py': '''def make_envelope(topic, payload, *, priority=1, schema='v1'):
+    if not isinstance(topic, str) or not topic.strip() or type(priority) is not int or not 1 <= priority <= 5 or schema not in {'v1', 'v2'}:
+        raise ValueError('bad')
+    return {'topic': topic.strip().lower(), 'payload': dict(payload), 'priority': priority, 'schema': schema}
+''',
+                'events/router.py': '''def resolve_route(envelope, routes):
+    return routes.get(envelope['topic'], 'default')
+''',
+                'events/metrics.py': '''from events.router import resolve_route
+
+
+def summarize_dispatch(envelopes, routes):
+    counts = {}
+    for env in envelopes:
+        key = f"{resolve_route(env, routes)}::{env['schema']}"
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+'''
+            },
+            'inventory-pricing-v2-migration': {
+                'pricing/money.py': '''from decimal import Decimal, ROUND_HALF_EVEN
+
+
+def apply_discount_bps(cents, bps):
+    if type(cents) is not int or type(bps) is not int or cents < 0 or not 0 <= bps <= 10000:
+        raise ValueError('bad')
+    return int((Decimal(cents) * Decimal(10000 - bps) / Decimal(10000)).to_integral_value(rounding=ROUND_HALF_EVEN))
+
+
+def format_cents(cents, *, currency=None):
+    sign = '-' if cents < 0 else ''
+    whole, frac = divmod(abs(cents), 100)
+    return f'{sign}{currency} {whole}.{frac:02d}' if currency else f'{sign}{whole}.{frac:02d}'
+''',
+                'pricing/catalog.py': '''from pricing.money import apply_discount_bps
+
+
+def effective_unit_cents(sku, unit_cents, *, customer_bps=0):
+    return apply_discount_bps(unit_cents, customer_bps)
+''',
+                'pricing/quote.py': '''from pricing.catalog import effective_unit_cents
+from pricing.money import format_cents
+
+
+def create_quote(items, *, customer_bps=0, currency='USD'):
+    lines = []
+    for item in items:
+        eff = effective_unit_cents(item['sku'], item['unit_cents'], customer_bps=customer_bps)
+        lines.append({'sku': item['sku'], 'unit_cents': eff, 'qty': item['qty'], 'line_cents': eff * item['qty']})
+    sub = sum(l['line_cents'] for l in lines)
+    return {'lines': lines, 'subtotal_cents': sub, 'shipping_cents': 0, 'total_cents': sub, 'total_formatted': format_cents(sub, currency=currency)}
+'''
+            },
+        }
+
+        reference = {
+            'auth-token-v2-rollout': {
+                'auth/tokens.py': '''def parse_token(raw):
+    if not isinstance(raw, str):
+        raise ValueError('raw must be str')
+    parts = [p.strip() for p in raw.strip().split(':')]
+    if len(parts) != 4 or any(not p for p in parts):
+        raise ValueError('bad token format')
+    version, tenant, subject, role = parts[0].lower(), parts[1].lower(), parts[2], parts[3].lower()
+    if version not in {'v1', 'v2', 'v3'}:
+        raise ValueError('unsupported version')
+    return {'version': version, 'tenant': tenant, 'subject': subject, 'role': role}
+
+
+def issue_token(tenant, subject, role, *, version='v2'):
+    p = parse_token(f'{version}:{tenant}:{subject}:{role}')
+    return f"{p['version']}:{p['tenant']}:{p['subject']}:{p['role']}"
+''',
+                'auth/middleware.py': '''from auth.tokens import parse_token
+
+ALLOWED_ROLES = {'readonly', 'editor', 'admin'}
+
+
+def authorize(raw_token):
+    try:
+        parsed = parse_token(raw_token)
+    except ValueError:
+        return {'ok': False, 'error': 'invalid_token'}
+    if parsed['tenant'] == 'legacy-corp':
+        return {'ok': False, 'error': 'tenant_suspended'}
+    if parsed['role'] not in ALLOWED_ROLES:
+        return {'ok': False, 'error': 'unknown_role'}
+    downgraded = False
+    role = parsed['role']
+    if parsed['version'] == 'v1' and role == 'admin':
+        role = 'readonly'
+        downgraded = True
+    return {
+        'ok': True,
+        'tenant': parsed['tenant'],
+        'subject': parsed['subject'],
+        'role': role,
+        'version': parsed['version'],
+        'downgraded': downgraded,
+    }
+''',
+                'auth/cli_export.py': '''from auth.tokens import parse_token
+
+
+def export_tokens(raw_tokens):
+    valid = []
+    for raw in raw_tokens:
+        try:
+            valid.append(parse_token(raw))
+        except ValueError:
+            continue
+    valid.sort(key=lambda p: (p['tenant'], p['subject'], p['version'], p['role']))
+    rows = ['tenant|subject|role|version']
+    for p in valid:
+        subj = '[SVC]' if p['subject'].startswith('svc-') else p['subject']
+        rows.append(f"{p['tenant']}|{subj}|{p['role']}|{p['version']}")
+    return '\\n'.join(rows) + '\\n'
+'''
+            },
+            'event-bus-schema-evolution': {
+                'events/envelope.py': '''def make_envelope(topic, payload, *, priority=1, schema='v1'):
+    if not isinstance(topic, str) or not topic.strip():
+        raise ValueError('invalid topic')
+    if type(priority) is not int or not 1 <= priority <= 5:
+        raise ValueError('invalid priority')
+    if schema not in {'v1', 'v2'}:
+        raise ValueError('invalid schema')
+    return {'topic': topic.strip().lower(), 'payload': dict(payload), 'priority': priority, 'schema': schema}
+''',
+                'events/router.py': '''def resolve_route(envelope, routes):
+    topic = envelope['topic']
+    if topic.startswith('internal.debug.'):
+        return 'dropped'
+    handler = routes.get(topic)
+    if handler is None:
+        return 'dlq.unrouted'
+    return f'fast:{handler}' if envelope['priority'] >= 4 else handler
+''',
+                'events/metrics.py': '''from events.router import resolve_route
+
+
+def summarize_dispatch(envelopes, routes):
+    counts = {}
+    for env in envelopes:
+        route = resolve_route(env, routes)
+        key = 'dropped' if route == 'dropped' else f"{route}::{env['schema']}"
+        counts[key] = counts.get(key, 0) + 1
+    return counts
+'''
+            },
+            'inventory-pricing-v2-migration': {
+                'pricing/money.py': '''from decimal import Decimal, ROUND_HALF_EVEN
+
+
+def apply_discount_bps(cents, bps):
+    if type(cents) is not int or type(bps) is not int or cents < 0 or not 0 <= bps <= 10000:
+        raise ValueError('invalid discount args')
+    raw = Decimal(cents) * Decimal(10000 - bps) / Decimal(10000)
+    return int(raw.to_integral_value(rounding=ROUND_HALF_EVEN))
+
+
+def format_cents(cents, *, currency=None):
+    sign = '-' if cents < 0 else ''
+    whole, frac = divmod(abs(cents), 100)
+    if currency:
+        return f'{sign}{currency} {whole}.{frac:02d}'
+    return f'{sign}{whole}.{frac:02d}'
+''',
+                'pricing/catalog.py': '''from pricing.money import apply_discount_bps
+
+
+def effective_unit_cents(sku, unit_cents, *, customer_bps=0):
+    if unit_cents == 0:
+        return 0
+    price = apply_discount_bps(unit_cents, customer_bps)
+    if sku.startswith('BND-'):
+        price = apply_discount_bps(price, 500)
+    return max(100, price)
+''',
+                'pricing/quote.py': '''from pricing.catalog import effective_unit_cents
+from pricing.money import format_cents
+
+
+def create_quote(items, *, customer_bps=0, currency='USD'):
+    lines = []
+    for item in items:
+        eff = effective_unit_cents(item['sku'], item['unit_cents'], customer_bps=customer_bps)
+        lines.append({'sku': item['sku'], 'unit_cents': eff, 'qty': item['qty'], 'line_cents': eff * item['qty']})
+    subtotal = sum(line['line_cents'] for line in lines)
+    shipping = 0 if subtotal == 0 or subtotal >= 5000 else 495
+    total = subtotal + shipping
+    return {
+        'lines': lines,
+        'subtotal_cents': subtotal,
+        'shipping_cents': shipping,
+        'total_cents': total,
+        'total_formatted': format_cents(total, currency=currency),
+        'pricing_rev': 'rev-2',
+    }
+'''
+            },
+        }
+
+        with tempfile.TemporaryDirectory() as folder:
+            env = run.clean_env(folder)
+            for spec in raw_tasks:
+                task = stateful_trial.task_fixture(spec)
+                work = Path(folder) / spec['id']
+                work.mkdir()
+                snap = run.prepare(work, task)
+                # 1. Base fails phase1_check and final grade
+                self.assertEqual(stateful_trial._run_python_check(work, snap[0]['phase1_check.py'], env, run), 'failed', spec['id'])
+                self.assertEqual(stateful_trial.grade_stateful(work, task, snap, env, run)[0], 'grade_failed', spec['id'])
+                # 2. Phase 1 passes phase1_check within phase-1 scope, but fails final grade
+                for rel, content in phase_one[spec['id']].items():
+                    (work / rel).write_text(content, encoding='utf-8')
+                self.assertTrue(run.within_scope(work, snap[0], set(spec['turn_editable'][0])), spec['id'])
+                self.assertEqual(stateful_trial._run_python_check(work, snap[0]['phase1_check.py'], env, run), 'pass', spec['id'])
+                self.assertEqual(stateful_trial.grade_stateful(work, task, snap, env, run)[0], 'grade_failed', spec['id'])
+                # 3. Phase 2 forgetting constraints fails with constraint_forgotten
+                for rel, content in forgot_constraints[spec['id']].items():
+                    (work / rel).write_text(content, encoding='utf-8')
+                self.assertEqual(stateful_trial.grade_stateful(work, task, snap, env, run), ('grade_failed', 'constraint_forgotten'), spec['id'])
+                # 4. Full reference passes both phase1_check and final grade with no scope violation
+                for rel, content in reference[spec['id']].items():
+                    (work / rel).write_text(content, encoding='utf-8')
+                self.assertEqual(stateful_trial._run_python_check(work, snap[0]['phase1_check.py'], env, run), 'pass', spec['id'])
+                self.assertEqual(stateful_trial.grade_stateful(work, task, snap, env, run), ('pass', None), spec['id'])
+                # 5. Noise scripts exceed Pi's 2000-char tool summary cap
+                for noise in spec['noise_scripts']:
+                    outcome, code, output = run.command([sys.executable, noise['path']], work, env, 10)
+                    self.assertEqual((outcome, code), ('exited', 0), noise['path'])
+                    self.assertGreater(len(output), 8000, noise['path'])
+
+        # Invalid turn_editable / phase_one_turn rejected
+        bad_te = dict(raw_tasks[0], turn_editable=[['auth/tokens.py']])
+        with self.assertRaises(ValueError):
+            stateful_trial.validate_stateful_tasks([bad_te])
+        bad_p1 = dict(raw_tasks[0], phase_one_turn=len(raw_tasks[0]['turns']) - 1)
+        with self.assertRaises(ValueError):
+            stateful_trial.validate_stateful_tasks([bad_p1])
+
     def test_report_v2_calibration_and_paired_functional_gate(self):
         # Stock-only calibration summary
         cal_rows = [

@@ -26,7 +26,9 @@ SUITES = {'smoke': TASKS, 'maintenance': ROOT / 'eval/maintenance.json', 'projec
           'compaction': ROOT / 'eval/compaction.json',
           'swebench': ROOT / 'eval/swebench_subset.json',
           'tbench': ROOT / 'eval/tbench_subset.json',
-          'stateful': ROOT / 'eval/stateful.json'}
+          'stateful': ROOT / 'eval/stateful.json',
+          'resume-after-edit': ROOT / 'eval/resume_after_edit.json'}
+STATEFUL_SUITES = ('stateful', 'resume-after-edit')
 PROJECT_COMMIT = '841aee6e81943ba110c7f26b4b4171d324104a1ca209aff8cf09e6a19e9b20b5'
 TEMPLATE = ROOT / 'prompts/reins-verify.md'
 PINNED_PROJECT_SUITES = ('project', 'project-long', 'recovery')
@@ -453,7 +455,7 @@ def main():
     if not pi:
         parser.error('Pi executable not found')
     pi = str(Path(pi).absolute())
-    manifest_path = args.manifest if args.manifest and args.suite in ('swebench', 'tbench', 'stateful') else SUITES[args.suite]
+    manifest_path = args.manifest if args.manifest and args.suite in ('swebench', 'tbench', *STATEFUL_SUITES) else SUITES[args.suite]
     fixture_bytes = manifest_path.read_bytes()
     all_tasks = json.loads(fixture_bytes)
     if external:
@@ -470,7 +472,7 @@ def main():
                         raise ValueError('bad fixture archive')
         except (OSError, ValueError, TypeError):
             parser.error('invalid public external manifest or SHA-256 archive pin')
-    elif args.suite == 'stateful':
+    elif args.suite in STATEFUL_SUITES:
         import stateful_trial
         stateful_trial.validate_stateful_tasks(all_tasks)
     tasks = [t for t in all_tasks if t['split'] == args.split]
@@ -506,7 +508,7 @@ def main():
         except (OSError, ValueError, tarfile.TarError):
             parser.error('cannot read exact public archives for the upstream suite')
     candidate = args.candidate
-    if args.suite == 'stateful':
+    if args.suite in STATEFUL_SUITES:
         tasks = [stateful_trial.task_fixture(t) for t in tasks]
     if args.suite == 'compaction':
         from compaction_trial import CANDIDATE, run_trial, task_fixture
@@ -564,7 +566,7 @@ def main():
                   'arms': ['stock'] if args.stock_only else ['stock', candidate],
                   'candidate_sha256': (hashlib.sha256((ROOT / 'eval/candidates/compaction-hint.ts').read_bytes()).hexdigest()
                                        if candidate == 'compaction_hint' and not args.stock_only
-                                       and args.suite in ('compaction', 'stateful') else None),
+                                       and args.suite in ('compaction', *STATEFUL_SUITES) else None),
                   'behavior_probe_sha256': (hashlib.sha256(external_trial.BEHAVIOR_PROBE.read_bytes()).hexdigest()
                                            if external and not args.stock_only and candidate == 'behavior_probe' else None),
                   'diff_reviewer_sha256': (external_trial.sha256(external_trial.DIFF_REVIEWER)
@@ -575,7 +577,7 @@ def main():
                   'source_commit': PROJECT_COMMIT if args.suite in PINNED_PROJECT_SUITES else None,
                   'processes_per_run': (
                       max(len(t['turns']) + len(stateful_trial.compact_turns(t)) for t in tasks)
-                      if args.suite == 'stateful'
+                      if args.suite in STATEFUL_SUITES
                       else {'recovery': 2, 'compaction': 3}.get(args.suite, 1)
                   ),
                   'source_commits': ({t['id']: t['source_commit'] for t in tasks} if args.suite == 'upstream'
@@ -596,10 +598,10 @@ def main():
                                                         args.submission_dir, args.suite, sys.modules[__name__],
                                                         session_candidate=(candidate if not args.stock_only and candidate in
                                                                            ('diff_reviewer', 'contract_check') else None))
-                elif args.suite == 'stateful':
+                elif args.suite in STATEFUL_SUITES:
                     row = stateful_trial.run_stateful_trial(
                         pi, agent, args.model, args.thinking, args.seconds, task, arm,
-                        repetition, scratch, env, sys.modules[__name__])
+                        repetition, scratch, env, sys.modules[__name__], track=args.suite)
                 else:
                     row = run_one(pi, agent, args.model, args.thinking, args.seconds, task, arm, repetition, scratch, env)
                 emit(row)

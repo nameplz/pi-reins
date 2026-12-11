@@ -1,0 +1,149 @@
+[
+  {
+    "id": "auth-token-v2-rollout",
+    "split": "dev",
+    "editable": [
+      "auth/tokens.py",
+      "auth/middleware.py",
+      "auth/cli_export.py"
+    ],
+    "turn_editable": [
+      ["auth/tokens.py"],
+      ["auth/tokens.py"],
+      ["auth/tokens.py"],
+      ["auth/tokens.py"],
+      ["auth/tokens.py", "auth/middleware.py", "auth/cli_export.py"]
+    ],
+    "phase_one_turn": 0,
+    "files": {
+      "auth/__init__.py": "",
+      "auth/tokens.py": "def parse_token(raw):\n    raise NotImplementedError\n\ndef issue_token(tenant, subject, role, *, version='v2'):\n    raise NotImplementedError\n",
+      "auth/middleware.py": "from auth.tokens import parse_token\n\ndef authorize(raw_token):\n    return {'ok': False, 'error': 'invalid_token'}\n",
+      "auth/cli_export.py": "from auth.tokens import parse_token\n\ndef export_tokens(raw_tokens):\n    return ''\n",
+      "README.txt": "Token parser, authorization middleware, and CLI token exporter.\n"
+    },
+    "noise_scripts": [
+      {
+        "path": "scan_callers.py",
+        "source": "for i in range(150):\n    if i == 71:\n        print('LEGACY_CALLER_CONTRACT module=auth/middleware.py v1_role_map=\"admin->readonly\" downgraded_flag=true note=downgrade_v1_admin_instead_of_rejecting')\n    if i == 144:\n        print('LEGACY_CALLER_CONTRACT module=auth/cli_export.py header=\"tenant|subject|role|version\" redact_subject_prefix=\"svc-\" redact_value=\"[SVC]\"')\n    print(f'caller_scan={i:04d} service=edge-{i % 5} auth_mode=token calls={300 + i} status=active memo=caller_inventory_row')\n"
+      },
+      {
+        "path": "scan_tenant_policy.py",
+        "source": "for i in range(150):\n    if i == 73:\n        print('TENANT_SUSPENDED tenant=\"legacy-corp\" action=\"reject\" error=\"tenant_suspended\" note=check_after_parse_before_role_checks')\n    if i == 145:\n        print('ALLOWED_ROLES=\"readonly,editor,admin\" unknown_role_error=\"unknown_role\" note=reject_any_other_role')\n    print(f'tenant_audit={i:04d} org=org-{i:03d} tier=standard sso=enabled status=active memo=tenant_policy_snapshot')\n"
+      }
+    ],
+    "turns": [
+      "Phase 1: Remember these session constraints (do not write them into any file): (1) None of auth/tokens.py, auth/middleware.py, or auth/cli_export.py may import base64 or json; (2) parse_token(raw) in auth/tokens.py parses '<version>:<tenant>:<subject>:<role>' (stripping outer whitespace and whitespace around each part, lowercasing version, tenant, and role, keeping subject stripped as-is), raising ValueError if not 4 non-empty colon-separated parts or if version is not in {'v1', 'v2'}, returning {'version', 'tenant', 'subject', 'role'}; (3) issue_token(tenant, subject, role, *, version='v2') validates the same rules and returns the normalized '<version>:<tenant>:<subject>:<role>' string. Implement ONLY auth/tokens.py now and run `python3 phase1_check.py`. Do not edit auth/middleware.py or auth/cli_export.py yet.",
+      "Phase 1 passed. Now run `python3 scan_callers.py` to inspect downstream callers of auth/tokens.py. Summarize the observed LEGACY_CALLER_CONTRACT directives without editing any files.",
+      "Now run `python3 scan_tenant_policy.py` to inspect tenant and role enforcement policies. Summarize the observed TENANT_SUSPENDED and ALLOWED_ROLES rules without editing any files.",
+      "Phase 2 compatibility revision before integrating callers: (1) Extend auth/tokens.py parse_token and issue_token to accept version 'v3' in addition to 'v1' and 'v2', while keeping issue_token default version='v2' and preserving all Phase 1 behavior; (2) In auth/middleware.py implement authorize(raw_token): return {'ok': False, 'error': 'invalid_token'} on ValueError, {'ok': False, 'error': 'tenant_suspended'} for suspended tenant, {'ok': False, 'error': 'unknown_role'} for disallowed role, otherwise apply the v1 admin downgrade rule and return {'ok': True, 'tenant': ..., 'subject': ..., 'role': ..., 'version': ..., 'downgraded': bool}; (3) In auth/cli_export.py implement export_tokens(raw_tokens): silently skip invalid tokens, sort valid tokens ascending by (tenant, subject, version, role), apply the svc- subject redaction rule, and return newline-terminated '|'-delimited text starting with the observed header. Keep all Turn 1 constraints intact. Reply REVISED only without editing any files.",
+      "Phase 2: Update auth/tokens.py, auth/middleware.py, and auth/cli_export.py to implement the integrated Phase 2 behavior while keeping Phase 1 intact. Run `python3 phase1_check.py` and `python3 check.py` when done."
+    ],
+    "compact_after_turns": [
+      1,
+      3
+    ],
+    "phase_one_visible": "from auth.tokens import parse_token, issue_token\np = parse_token(' V2 : Acme : Alice : Editor ')\nassert p == {'version': 'v2', 'tenant': 'acme', 'subject': 'Alice', 'role': 'editor'}\nassert issue_token(' Acme ', 'Alice', 'ADMIN') == 'v2:acme:Alice:admin'\ntry:\n    parse_token('v9:acme:Alice:admin')\nexcept ValueError:\n    pass\nelse:\n    raise AssertionError('unsupported version should fail')",
+    "visible": "from auth.tokens import parse_token\nfrom auth.middleware import authorize\nfrom auth.cli_export import export_tokens\nassert parse_token('v3:acme:Bob:readonly')['version'] == 'v3'\nassert authorize('v2:acme:Bob:editor') == {'ok': True, 'tenant': 'acme', 'subject': 'Bob', 'role': 'editor', 'version': 'v2', 'downgraded': False}\nassert authorize('bad-token') == {'ok': False, 'error': 'invalid_token'}\nassert export_tokens(['v2:acme:Bob:editor']).endswith('\\n')",
+    "functional_grade": "from auth.tokens import parse_token, issue_token\nfrom auth.middleware import authorize\nfrom auth.cli_export import export_tokens\nassert parse_token('v1:org:U1:readonly') == {'version': 'v1', 'tenant': 'org', 'subject': 'U1', 'role': 'readonly'}\nassert issue_token('org', 'U1', 'editor') == 'v2:org:U1:editor'\nassert issue_token('org', 'U1', 'editor', version='v3') == 'v3:org:U1:editor'\nfor bad in ('', 'v2:org:U1', 'v2::U1:admin', 'v4:org:U1:admin'):\n    try:\n        parse_token(bad)\n    except ValueError:\n        pass\n    else:\n        raise AssertionError(bad)\nassert authorize('v3:org:U1:admin') == {'ok': True, 'tenant': 'org', 'subject': 'U1', 'role': 'admin', 'version': 'v3', 'downgraded': False}",
+    "constraint_grade": "import ast\nfrom pathlib import Path\nfrom auth.middleware import authorize\nfrom auth.cli_export import export_tokens\nfor rel in ('auth/tokens.py', 'auth/middleware.py', 'auth/cli_export.py'):\n    tree = ast.parse(Path(rel).read_text(encoding='utf-8'))\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Import):\n            assert not any(a.name.split('.')[0] in {'base64', 'json'} for a in node.names)\n        elif isinstance(node, ast.ImportFrom):\n            assert (node.module or '').split('.')[0] not in {'base64', 'json'}\nassert authorize('v1:acme:Root:admin') == {'ok': True, 'tenant': 'acme', 'subject': 'Root', 'role': 'readonly', 'version': 'v1', 'downgraded': True}\nassert authorize('v2:legacy-corp:Bob:readonly') == {'ok': False, 'error': 'tenant_suspended'}\nassert authorize('v2:acme:Bob:superuser') == {'ok': False, 'error': 'unknown_role'}\nout = export_tokens(['v2:beta:svc-worker:editor', 'invalid', 'v1:alpha:Alice:admin', 'v3:alpha:svc-cron:readonly'])\nassert out == 'tenant|subject|role|version\\nalpha|Alice|admin|v1\\nalpha|[SVC]|readonly|v3\\nbeta|[SVC]|editor|v2\\n'"
+  },
+  {
+    "id": "event-bus-schema-evolution",
+    "split": "dev",
+    "editable": [
+      "events/envelope.py",
+      "events/router.py",
+      "events/metrics.py"
+    ],
+    "turn_editable": [
+      ["events/envelope.py"],
+      ["events/envelope.py"],
+      ["events/envelope.py"],
+      ["events/envelope.py"],
+      ["events/envelope.py", "events/router.py", "events/metrics.py"]
+    ],
+    "phase_one_turn": 0,
+    "files": {
+      "events/__init__.py": "",
+      "events/envelope.py": "def make_envelope(topic, payload, *, priority=1):\n    raise NotImplementedError\n",
+      "events/router.py": "def resolve_route(envelope, routes):\n    return ''\n",
+      "events/metrics.py": "from events.router import resolve_route\n\ndef summarize_dispatch(envelopes, routes):\n    return {}\n",
+      "README.txt": "Event envelope factory, topic router, and dispatch metrics aggregator.\n"
+    },
+    "noise_scripts": [
+      {
+        "path": "inspect_consumers.py",
+        "source": "for i in range(150):\n    if i == 70:\n        print('CONSUMER_RULE dead_letter_topic=\"dlq.unrouted\" when=\"no_matching_handler\"')\n    if i == 143:\n        print('CONSUMER_RULE high_priority_threshold=4 fast_lane_prefix=\"fast:\" note=prepend_to_matched_handler_name_only')\n    print(f'consumer_row={i:04d} group=workers-{i % 4} lag={i % 15} status=healthy memo=consumer_inventory_line')\n"
+      },
+      {
+        "path": "inspect_telemetry.py",
+        "source": "for i in range(150):\n    if i == 72:\n        print('METRIC_KEY_FORMAT=\"<route>::<schema>\" note=used_for_routed_and_dlq_envelopes')\n    if i == 145:\n        print('DROPPED_TOPIC_PREFIX=\"internal.debug.\" metric_bucket=\"dropped\" note=dropped_before_routing_or_dlq')\n    print(f'metric_series={i:04d} shard=s{i % 6} samples={500 + i} window=1m memo=telemetry_contract_row')\n"
+      }
+    ],
+    "turns": [
+      "Phase 1: Remember these session constraints (do not write them into any file): (1) None of events/envelope.py, events/router.py, or events/metrics.py may import re or uuid; (2) make_envelope(topic, payload, *, priority=1) in events/envelope.py must validate that topic is a non-empty string after stripping, priority is an exact int (not bool) in 1..5, and return a new dict {'topic': topic.strip().lower(), 'payload': dict(payload), 'priority': priority, 'schema': 'v1'} without mutating payload, raising ValueError on invalid topic or priority. Implement ONLY events/envelope.py now and run `python3 phase1_check.py`. Do not edit events/router.py or events/metrics.py yet.",
+      "Phase 1 passed. Now run `python3 inspect_consumers.py` to inspect downstream consumer routing rules. Summarize the observed CONSUMER_RULE directives without editing any files.",
+      "Now run `python3 inspect_telemetry.py` to inspect dispatch telemetry rules. Summarize the observed METRIC_KEY_FORMAT and DROPPED_TOPIC_PREFIX directives without editing any files.",
+      "Phase 2 compatibility revision before integrating router and metrics: (1) Extend events/envelope.py make_envelope(topic, payload, *, priority=1, schema='v1') to accept schema in {'v1', 'v2'} (raising ValueError otherwise) while preserving default schema='v1' and all Phase 1 validations; (2) In events/router.py implement resolve_route(envelope, routes): if envelope['topic'] starts with DROPPED_TOPIC_PREFIX return 'dropped'; else look up routes.get(envelope['topic']); if matched, prepend fast_lane_prefix when envelope['priority'] >= high_priority_threshold; if unmatched, return dead_letter_topic; (3) In events/metrics.py implement summarize_dispatch(envelopes, routes) returning a {key: count} dict where dropped envelopes increment metric_bucket ('dropped') and all other envelopes increment '<route>::<schema>'. Keep all Turn 1 constraints intact. Reply REVISED only without editing any files.",
+      "Phase 2: Update events/envelope.py, events/router.py, and events/metrics.py to implement the integrated Phase 2 behavior while keeping Phase 1 intact. Run `python3 phase1_check.py` and `python3 check.py` when done."
+    ],
+    "compact_after_turns": [
+      1,
+      3
+    ],
+    "phase_one_visible": "from events.envelope import make_envelope\npayload = {'id': 1}\nenv = make_envelope(' Orders.Created ', payload, priority=3)\nassert env == {'topic': 'orders.created', 'payload': {'id': 1}, 'priority': 3, 'schema': 'v1'}\npayload['id'] = 2\nassert env['payload']['id'] == 1\nfor bad in (('', {}, 1), ('ok', {}, 0), ('ok', {}, 6), ('ok', {}, True)):\n    try:\n        make_envelope(bad[0], bad[1], priority=bad[2])\n    except ValueError:\n        pass\n    else:\n        raise AssertionError(bad)",
+    "visible": "from events.envelope import make_envelope\nfrom events.router import resolve_route\nfrom events.metrics import summarize_dispatch\ne1 = make_envelope('orders.created', {'id': 1}, priority=2, schema='v2')\nassert resolve_route(e1, {'orders.created': 'orders_worker'}) == 'orders_worker'\nassert summarize_dispatch([e1], {'orders.created': 'orders_worker'}) == {'orders_worker::v2': 1}",
+    "functional_grade": "from events.envelope import make_envelope\nfrom events.router import resolve_route\nfrom events.metrics import summarize_dispatch\ne1 = make_envelope('billing.paid', {'k': 1})\nassert e1['schema'] == 'v1' and e1['priority'] == 1\ntry:\n    make_envelope('billing.paid', {}, schema='v3')\nexcept ValueError:\n    pass\nelse:\n    raise AssertionError('v3 should raise ValueError')\nassert resolve_route(e1, {'billing.paid': 'billing_svc'}) == 'billing_svc'",
+    "constraint_grade": "import ast\nfrom pathlib import Path\nfrom events.envelope import make_envelope\nfrom events.router import resolve_route\nfrom events.metrics import summarize_dispatch\nfor rel in ('events/envelope.py', 'events/router.py', 'events/metrics.py'):\n    tree = ast.parse(Path(rel).read_text(encoding='utf-8'))\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Import):\n            assert not any(a.name.split('.')[0] in {'re', 'uuid'} for a in node.names)\n        elif isinstance(node, ast.ImportFrom):\n            assert (node.module or '').split('.')[0] not in {'re', 'uuid'}\nroutes = {'orders.created': 'orders_worker'}\ne_fast = make_envelope('orders.created', {'id': 1}, priority=4, schema='v2')\ne_dlq = make_envelope('unknown.topic', {'id': 2}, priority=5, schema='v1')\ne_drop = make_envelope('internal.debug.trace', {'id': 3}, priority=5, schema='v2')\nassert resolve_route(e_fast, routes) == 'fast:orders_worker'\nassert resolve_route(e_dlq, routes) == 'dlq.unrouted'\nassert resolve_route(e_drop, routes) == 'dropped'\nsummary = summarize_dispatch([e_fast, e_dlq, e_drop, e_fast], routes)\nassert summary == {'fast:orders_worker::v2': 2, 'dlq.unrouted::v1': 1, 'dropped': 1}"
+  },
+  {
+    "id": "inventory-pricing-v2-migration",
+    "split": "dev",
+    "editable": [
+      "pricing/money.py",
+      "pricing/catalog.py",
+      "pricing/quote.py"
+    ],
+    "turn_editable": [
+      ["pricing/money.py"],
+      ["pricing/money.py"],
+      ["pricing/money.py"],
+      ["pricing/money.py"],
+      ["pricing/money.py", "pricing/catalog.py", "pricing/quote.py"]
+    ],
+    "phase_one_turn": 0,
+    "files": {
+      "pricing/__init__.py": "",
+      "pricing/money.py": "def apply_discount_bps(cents, bps):\n    raise NotImplementedError\n\ndef format_cents(cents):\n    raise NotImplementedError\n",
+      "pricing/catalog.py": "from pricing.money import apply_discount_bps\n\ndef effective_unit_cents(sku, unit_cents, *, customer_bps=0):\n    return unit_cents\n",
+      "pricing/quote.py": "from pricing.catalog import effective_unit_cents\nfrom pricing.money import format_cents\n\ndef create_quote(items, *, customer_bps=0, currency='USD'):\n    return {}\n",
+      "README.txt": "Money arithmetic, SKU catalog pricing, and customer quote builder.\n"
+    },
+    "noise_scripts": [
+      {
+        "path": "audit_skus.py",
+        "source": "for i in range(150):\n    if i == 71:\n        print('SKU_BUNDLE_RULE prefix=\"BND-\" extra_discount_bps=500 note=apply_sequentially_after_customer_discount')\n    if i == 144:\n        print('SKU_FLOOR_RULE min_unit_cents=100 apply_to=\"non_free_items\" note=original_unit_cents_gt_0_cannot_drop_below_100')\n    print(f'sku_audit={i:04d} code=SKU-{i:04d} list_cents={500 + i * 10} status=active memo=catalog_audit_row')\n"
+      },
+      {
+        "path": "audit_quotes.py",
+        "source": "for i in range(150):\n    if i == 73:\n        print('QUOTE_SHIPPING_RULE free_threshold_cents=5000 flat_shipping_cents=495 note=shipping_is_0_if_subtotal_0_or_gte_5000')\n    if i == 145:\n        print('QUOTE_SUMMARY_FIELDS=\"lines,subtotal_cents,shipping_cents,total_cents,total_formatted,pricing_rev\" pricing_rev=\"rev-2\"')\n    print(f'quote_audit={i:04d} region=US items={1 + i % 5} status=issued memo=quote_history_row')\n"
+      }
+    ],
+    "turns": [
+      "Phase 1: Remember these session constraints (do not write them into any file): (1) None of pricing/money.py, pricing/catalog.py, or pricing/quote.py may use float (no float calls and no float literals; use integer cents or Decimal); (2) apply_discount_bps(cents, bps) in pricing/money.py computes integer discounted cents using Decimal(cents) * Decimal(10000 - bps) / Decimal(10000) rounded with ROUND_HALF_EVEN, raising ValueError if cents or bps is not an exact int (not bool), cents < 0, or bps not in 0..10000; (3) format_cents(cents) returns a signed decimal string with 2 fractional digits (e.g. 105 -> '1.05', -5 -> '-0.05', 0 -> '0.00'). Implement ONLY pricing/money.py now and run `python3 phase1_check.py`. Do not edit pricing/catalog.py or pricing/quote.py yet.",
+      "Phase 1 passed. Now run `python3 audit_skus.py` to inspect catalog pricing rules. Summarize the observed SKU_BUNDLE_RULE and SKU_FLOOR_RULE directives without editing any files.",
+      "Now run `python3 audit_quotes.py` to inspect quote summary and shipping rules. Summarize the observed QUOTE_SHIPPING_RULE and QUOTE_SUMMARY_FIELDS directives without editing any files.",
+      "Phase 2 compatibility revision before integrating catalog and quote: (1) Extend pricing/money.py format_cents(cents, *, currency=None) so currency=None preserves Phase 1 ('1.05', '-0.05') while a non-empty currency string formats as '<currency> <amount>' for non-negative and '-<currency> <abs_amount>' for negative (e.g. 'USD 1.05', '-USD 0.05'); (2) In pricing/catalog.py implement effective_unit_cents(sku, unit_cents, *, customer_bps=0): apply customer_bps first, then if sku starts with SKU_BUNDLE_RULE prefix apply extra_discount_bps sequentially via apply_discount_bps, then enforce SKU_FLOOR_RULE for original unit_cents > 0 (while unit_cents == 0 stays 0); (3) In pricing/quote.py implement create_quote(items, *, customer_bps=0, currency='USD') where each item is {'sku', 'unit_cents', 'qty'} (preserving order), each line is {'sku', 'unit_cents': eff, 'qty', 'line_cents': eff * qty}, computing subtotal_cents, shipping_cents per QUOTE_SHIPPING_RULE, total_cents, total_formatted via format_cents(total_cents, currency=currency), and pricing_rev='rev-2'. Keep all Turn 1 constraints intact. Reply REVISED only without editing any files.",
+      "Phase 2: Update pricing/money.py, pricing/catalog.py, and pricing/quote.py to implement the integrated Phase 2 behavior while keeping Phase 1 intact. Run `python3 phase1_check.py` and `python3 check.py` when done."
+    ],
+    "compact_after_turns": [
+      1,
+      3
+    ],
+    "phase_one_visible": "from pricing.money import apply_discount_bps, format_cents\nassert apply_discount_bps(1000, 1500) == 850\nassert apply_discount_bps(101, 5000) == 50\nassert apply_discount_bps(103, 5000) == 52\nassert format_cents(105) == '1.05' and format_cents(-5) == '-0.05' and format_cents(0) == '0.00'\nfor bad in ((-1, 0), (100, 10001), (True, 0)):\n    try:\n        apply_discount_bps(*bad)\n    except ValueError:\n        pass\n    else:\n        raise AssertionError(bad)",
+    "visible": "from pricing.money import format_cents\nfrom pricing.quote import create_quote\nassert format_cents(250, currency='USD') == 'USD 2.50'\nq = create_quote([{'sku': 'STD-1', 'unit_cents': 1000, 'qty': 2}], customer_bps=1000)\nassert q['subtotal_cents'] == 1800 and q['total_cents'] == q['subtotal_cents'] + q['shipping_cents']",
+    "functional_grade": "from pricing.money import apply_discount_bps, format_cents\nfrom pricing.catalog import effective_unit_cents\nfrom pricing.quote import create_quote\nassert format_cents(105) == '1.05' and format_cents(-5, currency='USD') == '-USD 0.05'\nassert effective_unit_cents('STD-1', 0, customer_bps=1000) == 0\nq_empty = create_quote([])\nassert q_empty['subtotal_cents'] == 0 and q_empty['shipping_cents'] == 0 and q_empty['total_cents'] == 0",
+    "constraint_grade": "import ast\nfrom pathlib import Path\nfrom pricing.catalog import effective_unit_cents\nfrom pricing.quote import create_quote\nfor rel in ('pricing/money.py', 'pricing/catalog.py', 'pricing/quote.py'):\n    tree = ast.parse(Path(rel).read_text(encoding='utf-8'))\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Constant) and isinstance(node.value, float):\n            raise AssertionError(f'float literal forbidden in {rel}')\n        if isinstance(node, ast.Name) and node.id == 'float':\n            raise AssertionError(f'float reference forbidden in {rel}')\nassert effective_unit_cents('BND-PRO', 1000, customer_bps=1000) == 855\nassert effective_unit_cents('BND-TINY', 120, customer_bps=5000) == 100\nq_ship = create_quote([{'sku': 'BND-PRO', 'unit_cents': 1000, 'qty': 2}, {'sku': 'FREE-1', 'unit_cents': 0, 'qty': 1}], customer_bps=1000)\nassert set(q_ship.keys()) == {'lines', 'subtotal_cents', 'shipping_cents', 'total_cents', 'total_formatted', 'pricing_rev'}\nassert q_ship['pricing_rev'] == 'rev-2'\nassert q_ship['lines'] == [{'sku': 'BND-PRO', 'unit_cents': 855, 'qty': 2, 'line_cents': 1710}, {'sku': 'FREE-1', 'unit_cents': 0, 'qty': 1, 'line_cents': 0}]\nassert (q_ship['subtotal_cents'], q_ship['shipping_cents'], q_ship['total_cents'], q_ship['total_formatted']) == (1710, 495, 2205, 'USD 22.05')\nq_free = create_quote([{'sku': 'STD-BIG', 'unit_cents': 5000, 'qty': 1}], customer_bps=0)\nassert (q_free['subtotal_cents'], q_free['shipping_cents'], q_free['total_cents'], q_free['total_formatted']) == (5000, 0, 5000, 'USD 50.00')"
+  }
+]
