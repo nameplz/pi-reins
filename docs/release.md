@@ -16,4 +16,5 @@ Experimental Pi Package `0.1.0`. The scope of this first release is a measured, 
 - [ ] Verify naturally occurring credential renewal with an authorized account. Recheck provider and upstream terms at release.
 - [ ] Before declaring an improvement, find a candidate with a measurable advantage in development, then run authorized holdout trials. Publish only sanitized aggregates. A release of the current experimental package must not claim an improvement.
 - [x] Push the reviewed source and tag `v0.1.0` in the approved public repository. The remote uses Git SHA-256; the staged tree was checked byte-for-byte against the initial local SHA-1 tree before the matching SHA-256 commit was published.
-- [ ] From a clean environment, test install from the actual approved remote, revision update/rollback, disable and removal. Keep npm publication opt-in and separate.
+- [x] From a clean Pi 1.9.1 profile, install from the actual public remote, update `841aee6` → `07f6bfc`, filter out and restore the prompt, roll back to `v0.1.0`, confirm a pinned update does not advance it, and remove it.
+- [x] Publish the GitHub [experimental prerelease](https://github.com/nameplz/pi-reins/releases/tag/v0.1.0) and attach only the verified five-file archive. npm publication was not requested and remains disabled.
