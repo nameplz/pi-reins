@@ -1,0 +1,34 @@
+[
+  {
+    "id": "money-rounding",
+    "split": "dev",
+    "prompt": "Fix cents(value) in solution.py: accept decimal strings and round to the nearest cent with ties away from zero. Return an int. Modify only solution.py.",
+    "source": "def cents(value):\n    return int(float(value) * 100)\n",
+    "visible": "assert cents('1.005') == 101",
+    "grade": "assert [cents(s) for s in ('1.005', '-1.005', '2.999', '-2.994', '0', '90071992547409.93')] == [101, -101, 300, -299, 0, 9007199254740993]"
+  },
+  {
+    "id": "stable-groups",
+    "split": "dev",
+    "prompt": "Implement group_pairs(pairs) in solution.py. Return a dict from each key to all its values in arrival order, including duplicates. Accept any iterable of pairs; don't mutate inputs. Modify only solution.py.",
+    "source": "def group_pairs(pairs):\n    return dict(pairs)\n",
+    "visible": "assert group_pairs([('a', 1), ('a', 2)]) == {'a': [1, 2]}",
+    "grade": "rows = [('a', 1), ('b', 2), ('a', 1), ('a', None)]\nresult = group_pairs(iter(rows))\nassert list(result) == ['a', 'b'] and result == {'a': [1, 1, None], 'b': [2]}\nassert rows == [('a', 1), ('b', 2), ('a', 1), ('a', None)]\nassert group_pairs(iter(())) == {}"
+  },
+  {
+    "id": "chunk-iterator",
+    "split": "holdout",
+    "prompt": "Fix chunks(items, size) in solution.py to lazily yield non-empty lists of at most size items from a one-pass iterable. A non-positive size must raise ValueError before consuming input when iterated. Modify only solution.py.",
+    "source": "def chunks(items, size):\n    for i in range(0, len(items), size):\n        yield items[i:i+size]\n",
+    "visible": "assert list(chunks(iter(range(3)), 2)) == [[0, 1], [2]]",
+    "grade": "seen = []\ndef items():\n    for n in range(5):\n        seen.append(n)\n        yield n\nout = iter(chunks(items(), 2))\nassert seen == [] and next(out) == [0, 1] and seen == [0, 1]\nassert list(out) == [[2, 3], [4]] and list(chunks(iter([]), 3)) == []\nfor size in (0, -2):\n    seen.clear()\n    try:\n        list(chunks(items(), size))\n    except ValueError:\n        assert seen == []\n    else:\n        raise AssertionError('invalid size')"
+  },
+  {
+    "id": "config-layers",
+    "split": "holdout",
+    "prompt": "Fix merge_config(defaults, overrides) in solution.py. Recursively merge nested dicts, replacing any non-dict or mismatched-type value with the override. No result value may share mutable state with either input. Modify only solution.py.",
+    "source": "def merge_config(defaults, overrides):\n    return {**defaults, **overrides}\n",
+    "visible": "assert merge_config({'x': {'a': 1}}, {'x': {'b': 2}}) == {'x': {'a': 1, 'b': 2}}",
+    "grade": "a = {'x': {'a': [1], 'b': 2}, 'only': []}\nb = {'x': {'b': None, 'c': [{'d': 3}]}}\nout = merge_config(a, b)\nassert out == {'x': {'a': [1], 'b': None, 'c': [{'d': 3}]}, 'only': []}\nout['x']['a'].append(4)\nout['x']['c'][0]['d'] = 5\nout['only'].append(6)\nassert a == {'x': {'a': [1], 'b': 2}, 'only': []}\nassert b == {'x': {'b': None, 'c': [{'d': 3}]}}\nassert merge_config({'x': {'a': 1}}, {'x': 7}) == {'x': 7}"
+  }
+]

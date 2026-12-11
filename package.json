@@ -1,0 +1,16 @@
+{
+  "name": "pi-reins",
+  "version": "0.1.0",
+  "description": "Opt-in development prompts and reproducible experiments for Pi",
+  "private": true,
+  "license": "MIT",
+  "keywords": ["pi-package"],
+  "repository": {"type": "git", "url": "https://github.com/nameplz/pi-reins.git"},
+  "files": ["prompts/", "LICENSE", "NOTICE.md", "README.md"],
+  "pi": {"prompts": ["./prompts/reins-verify.md"]},
+  "scripts": {
+    "test": "python3 -m unittest discover -s tests -v",
+    "test:pi": "python3 tests/pi_smoke.py",
+    "test:catalog": "python3 tests/catalog_smoke.py"
+  }
+}

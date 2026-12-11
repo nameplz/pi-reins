@@ -1,0 +1,44 @@
+name: reins-pilot
+services:
+  egress:
+    build:
+      context: ../..
+      dockerfile: eval/docker/Dockerfile
+      target: egress
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 48
+    mem_limit: 256m
+    cpus: 1
+    tmpfs: ['/tmp:rw,nosuid,nodev,noexec,size=16m']
+    networks:
+      pilot: {}
+      uplink:
+        gw_priority: 1
+  runner:
+    build:
+      context: ../..
+      dockerfile: eval/docker/Dockerfile
+      target: runner
+    depends_on: [egress]
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 1g
+    cpus: 2
+    tmpfs: ['/tmp:rw,nosuid,nodev,size=128m,mode=1777']
+    environment:
+      NODE_USE_ENV_PROXY: '1'
+      HTTPS_PROXY: http://egress:8080
+      HTTP_PROXY: http://egress:8080
+    networks: [pilot]
+networks:
+  pilot:
+    internal: true
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+  uplink: {}

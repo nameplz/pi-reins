@@ -1,0 +1,10 @@
+**
+!eval/
+!eval/run.py
+!eval/tasks.json
+!eval/maintenance.json
+!eval/docker/
+!eval/docker/Dockerfile
+!eval/docker/squid.conf
+!prompts/
+!prompts/reins-verify.md

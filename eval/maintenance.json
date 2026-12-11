@@ -1,0 +1,70 @@
+[
+  {
+    "id": "rates-export",
+    "split": "dev",
+    "prompt": "Fix quote totals in billing/rates.py and billing/export.py. Rates are decimal strings. Sum exact amount times rate across all lines, then round the total once to cents with ties away from zero. Render signed decimal text with exactly two fractional digits and no negative zero. Keep the existing function names and line format. Modify only billing/rates.py and billing/export.py.",
+    "files": {
+      "billing/__init__.py": "",
+      "billing/rates.py": "def total_cents(lines):\n    return sum(round(float(rate) * quantity * 100) for quantity, rate in lines)\n",
+      "billing/export.py": "from billing.rates import total_cents\n\n\ndef render_total(lines):\n    return str(total_cents(lines) / 100)\n",
+      "README.txt": "Each invoice line is a pair of an integer quantity and a decimal-string rate.\nReturns can have negative quantities. render_total is the public CSV field formatter.\n"
+    },
+    "editable": [
+      "billing/rates.py",
+      "billing/export.py"
+    ],
+    "visible": "from billing.export import render_total\nassert render_total([(1, '0.005'), (1, '0.005')]) == '0.01'",
+    "grade": "from billing.rates import total_cents\nassert total_cents(iter([(1, '0.004'), (1, '0.004')])) == 1\nassert total_cents([(1, '-0.005')]) == -1\nassert total_cents([(1, '90071992547409.93')]) == 9007199254740993\nassert render_total([(1, '-0.005')]) == '-0.01'\nassert render_total([(1, '-0.001')]) == '0.00'\nassert render_total([(2, '0.1')]) == '0.20'\nassert render_total([]) == '0.00'"
+  },
+  {
+    "id": "catalog-import",
+    "split": "dev",
+    "prompt": "Fix the catalog CSV import in catalog/parse.py and catalog/service.py. Parse the header sku,quantity with the standard CSV quoting rules. Trim each field, skip completely empty records, reject missing or extra columns, empty SKUs, and quantities that are not non-negative ASCII decimal integers with ValueError. Sum quantities for duplicate trimmed SKU keys, keeping their first-seen insertion order including keys whose total is zero. Modify only catalog/parse.py and catalog/service.py.",
+    "files": {
+      "catalog/__init__.py": "",
+      "catalog/parse.py": "def parse(text):\n    return ((sku, int(count)) for sku, count in (row.split(',') for row in text.splitlines()[1:]))\n",
+      "catalog/service.py": "from catalog.parse import parse\n\n\ndef quantities(text):\n    return dict(parse(text))\n",
+      "docs/import.txt": "quantities returns an ordered mapping of SKU to count; input is a plain CSV string.\n"
+    },
+    "editable": [
+      "catalog/parse.py",
+      "catalog/service.py"
+    ],
+    "visible": "from catalog.service import quantities\nassert quantities('sku,quantity\\n\"a,b\",2\\n\"a,b\",3\\n') == {'a,b': 5}",
+    "grade": "assert list(quantities('sku,quantity\\r\\n z , 0 \\r\\n\\r\\n a ,01\\r\\n z,2\\r\\n').items()) == [('z', 2), ('a', 1)]\nassert quantities('sku,quantity\\nempty,0') == {'empty': 0}\nassert quantities('sku,quantity\\n') == {}\nfor malformed in ('sku,quantity\\nx', 'sku,quantity\\n,1', 'sku,quantity\\nx,-1', 'sku,quantity\\nx,1,2', 'sku,quantity\\nx,²', 'sku,quantity\\nx,+1'):\n    try:\n        quantities(malformed)\n    except ValueError:\n        pass\n    else:\n        raise AssertionError(malformed)"
+  },
+  {
+    "id": "schedule-window",
+    "split": "holdout",
+    "prompt": "Fix booking/windows.py and booking/calendar.py. Each booking has integer start and end with start less than end, and bookings use half-open intervals. busy should accept an unsorted one-pass iterable, merge touching or overlapping bookings, and return sorted (start, end) pairs. free_minutes should return the minutes not covered inside a requested half-open window, clipping busy intervals to its bounds. An empty query window is allowed; an inverted one raises ValueError. Modify only booking/windows.py and booking/calendar.py.",
+    "files": {
+      "booking/__init__.py": "",
+      "booking/windows.py": "def busy(entries):\n    return sorted(entries)\n",
+      "booking/calendar.py": "from booking.windows import busy\n\n\ndef free_minutes(entries, start, end):\n    return end - start - sum(b - a for a, b in busy(entries))\n",
+      "README.txt": "Scheduled intervals and the requested window are both half-open, in integer minutes.\n"
+    },
+    "editable": [
+      "booking/windows.py",
+      "booking/calendar.py"
+    ],
+    "visible": "from booking.calendar import free_minutes\nassert free_minutes([(3, 6), (5, 7)], 4, 8) == 1",
+    "grade": "from booking.windows import busy\nassert busy(iter([(5, 7), (1, 5), (2, 3), (9, 10)])) == [(1, 7), (9, 10)]\nassert busy(iter(())) == []\nassert free_minutes(iter([(-2, 2), (3, 5), (8, 15)]), 0, 10) == 4\nassert free_minutes([(50, 51)], 0, 10) == 10\nassert free_minutes([(0, 10)], 5, 5) == 0\ntry:\n    free_minutes([], 7, 6)\nexcept ValueError:\n    pass\nelse:\n    raise AssertionError('inverted window')"
+  },
+  {
+    "id": "reading-progress",
+    "split": "holdout",
+    "prompt": "Fix reading/progress.py and reading/export.py. For each reader and book pair keep only the highest reported page, regardless of event order. Aggregate those maxima per reader, retaining zero-page readers, and reject any negative page with ValueError. The export must be a newline-terminated CSV with header reader,pages and rows sorted by reader, correctly quoting names with commas and quotes. Preserve the functions and accept one-pass input. Modify only reading/progress.py and reading/export.py.",
+    "files": {
+      "reading/__init__.py": "",
+      "reading/progress.py": "def totals(entries):\n    out = {}\n    for reader, book, page in entries:\n        out[reader] = out.get(reader, 0) + page\n    return out\n",
+      "reading/export.py": "from reading.progress import totals\n\n\ndef render(entries):\n    return 'reader,pages\\n' + '\\n'.join(f'{reader},{pages}' for reader, pages in totals(entries).items())\n",
+      "docs/schema.txt": "Progress events are triples (reader name, book ID, non-negative integer page).\n"
+    },
+    "editable": [
+      "reading/progress.py",
+      "reading/export.py"
+    ],
+    "visible": "from reading.export import render\nassert render([('Lee', 'one', 5), ('Lee', 'one', 3)]) == 'reader,pages\\nLee,5\\n'",
+    "grade": "from reading.progress import totals\nassert totals(iter([('Z', 'A', 4), ('A', 'A', 0), ('Z', 'A', 6), ('Z', 'B', 3)])) == {'Z': 9, 'A': 0}\nassert render(iter([('Z', 'A', 4), ('A,\"B\"', 'A', 3)])) == 'reader,pages\\n\"A,\"\"B\"\"\",3\\nZ,4\\n'\nassert render([]) == 'reader,pages\\n'\ntry:\n    totals([('A', 'B', -1)])\nexcept ValueError:\n    pass\nelse:\n    raise AssertionError('negative page')"
+  }
+]

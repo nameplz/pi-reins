@@ -1,0 +1,7 @@
+.pi/
+.reins/
+__pycache__/
+*.py[cod]
+*.tgz
+.env*
+auth.json
