@@ -379,7 +379,7 @@ def main():
     parser.add_argument('--tbench-root', type=Path, help='directory of Terminal-Bench task folders for the tbench suite')
     parser.add_argument('--manifest', type=Path, help='optional custom manifest JSON for swebench, tbench, or stateful')
     parser.add_argument('--submission-dir', type=Path, help='empty directory for external task snapshots (graded separately)')
-    parser.add_argument('--candidate', choices=['template', 'compaction_hint', 'behavior_probe'], default='template',
+    parser.add_argument('--candidate', choices=['template', 'compaction_hint', 'behavior_probe', 'diff_reviewer'], default='template',
                         help='candidate arm when not using --stock-only')
     parser.add_argument('--external-evidence', type=Path, help='matched independent stock failures for a gated external dev comparison')
     parser.add_argument('--split', choices=['dev', 'holdout'], default='dev')
@@ -397,11 +397,11 @@ def main():
         parser.error('--upstream-root is required for the upstream suite')
     external = args.suite in ('swebench', 'tbench')
     if external and (args.split != 'dev' or (args.stock_only and args.repeats != 1)
-                     or (not args.stock_only and (args.suite != 'swebench' or args.candidate != 'behavior_probe'
+                     or (not args.stock_only and (args.suite != 'swebench' or args.candidate not in ('behavior_probe', 'diff_reviewer')
                                                   or args.repeats != 2 or args.external_evidence is None))):
         parser.error('external runs require stock dev calibration or a gated two-repeat SWE-bench dev pair')
-    if not external and args.candidate == 'behavior_probe':
-        parser.error('the behavior probe is gated to the external dev experiment')
+    if not external and args.candidate in ('behavior_probe', 'diff_reviewer'):
+        parser.error('this candidate is gated to the external dev experiment')
     if external and (args.submission_dir is None or not args.submission_dir.is_dir()
                      or args.submission_dir.is_symlink() or any(args.submission_dir.iterdir())):
         parser.error('provide an empty --submission-dir for external tasks; grade outside the OAuth runner')
@@ -466,7 +466,9 @@ def main():
     if external and not args.stock_only:
         try:
             evidence = json.loads(args.external_evidence.read_bytes())
-            external_trial.validate_pair_plan(tasks, evidence, args.model, args.thinking, args.seconds)
+            validate = (external_trial.validate_reviewer_plan if args.candidate == 'diff_reviewer'
+                        else external_trial.validate_pair_plan)
+            validate(tasks, evidence, args.model, args.thinking, args.seconds)
         except (OSError, ValueError, KeyError, TypeError):
             parser.error('the targeted external task must reproduce the same independent functional failure twice')
     if args.suite == 'recovery':
@@ -549,7 +551,9 @@ def main():
                                        if candidate == 'compaction_hint' and not args.stock_only
                                        and args.suite in ('compaction', 'stateful') else None),
                   'behavior_probe_sha256': (hashlib.sha256(external_trial.BEHAVIOR_PROBE.read_bytes()).hexdigest()
-                                           if external and not args.stock_only else None),
+                                           if external and not args.stock_only and candidate == 'behavior_probe' else None),
+                  'diff_reviewer_sha256': (external_trial.sha256(external_trial.DIFF_REVIEWER)
+                                           if external and not args.stock_only and candidate == 'diff_reviewer' else None),
                   'source_commit': PROJECT_COMMIT if args.suite in PINNED_PROJECT_SUITES else None,
                   'processes_per_run': {'recovery': 2, 'compaction': 3, 'stateful': 4}.get(args.suite, 1),
                   'source_commits': ({t['id']: t['source_commit'] for t in tasks} if args.suite == 'upstream'
@@ -567,7 +571,8 @@ def main():
                 elif external:
                     row = external_trial.run_submission(pi, agent, args.model, args.thinking, args.seconds,
                                                         task, arm, repetition, scratch, env, archive_root,
-                                                        args.submission_dir, args.suite, sys.modules[__name__])
+                                                        args.submission_dir, args.suite, sys.modules[__name__],
+                                                        review_experiment=candidate == 'diff_reviewer' and not args.stock_only)
                 elif args.suite == 'stateful':
                     row = stateful_trial.run_stateful_trial(
                         pi, agent, args.model, args.thinking, args.seconds, task, arm,

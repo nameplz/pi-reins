@@ -1,4 +1,6 @@
+import hashlib
 import io
+import json
 from pathlib import Path
 import sys
 import tarfile
@@ -6,7 +8,8 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'eval'))
-from external_trial import pack, sha256, unpack, validate_pair_plan, validate_public
+from external_trial import (merge_review_usage, pack, REVIEW_KIND, sha256, unpack, validate_pair_plan,
+                            validate_public, validate_reviewer_plan)
 from external_grade import restore_workspace_tests, verdict
 
 
@@ -20,7 +23,6 @@ class ExternalBenchmarkTests(unittest.TestCase):
                 validate_public([invalid])
 
     def test_paired_plan_requires_two_matched_stock_failures(self):
-        import hashlib
         task = {'id': 'fixture', 'archive_sha256': '0' * 64, 'prompt': 'Fix order.'}
         row = {'task': 'fixture', 'archive_sha256': task['archive_sha256'],
                'prompt_sha256': hashlib.sha256(task['prompt'].encode()).hexdigest(),
@@ -32,6 +34,32 @@ class ExternalBenchmarkTests(unittest.TestCase):
         for invalid in ([row, row], [row, dict(rows[1], status='pass')], [row, dict(rows[1], seconds=120)]):
             with self.assertRaises(ValueError):
                 validate_pair_plan([task], invalid, 'openai/example', 'medium', 300)
+
+    def test_diff_reviewer_requires_two_reproduced_failures_for_each_selected_task(self):
+        tasks = [{'id': name, 'archive_sha256': '0' * 64, 'prompt': 'Repair behavior.'}
+                 for name in ('pytest-dev__pytest-10356', 'xarray-example')]
+        rows = [dict(task=t['id'], archive_sha256=t['archive_sha256'],
+                     prompt_sha256=hashlib.sha256(t['prompt'].encode()).hexdigest(), model='openai/example',
+                     thinking='medium', seconds=300, arm='stock', status='grade_failed', failure_category='partial_fix',
+                     batch_sha256=h * 64, submission_sha256='a' * 64) for t in tasks for h in ('b', 'c')]
+        config = ('openai/example', 'medium', 300)
+        validate_reviewer_plan(tasks, rows, *config)
+        for selection, evidence in ((tasks[:1], rows[:2]), (tasks, rows[:3]),
+                                    (tasks, rows[:3] + [dict(rows[3], status='grader_invalid')]),
+                                    (tasks, rows[:3] + [rows[2]])):
+            with self.assertRaises(ValueError):
+                validate_reviewer_plan(selection, evidence, *config)
+
+    def test_attempt_without_reviewer_token_usage_is_not_zero_cost(self):
+        fields = ('input', 'output', 'totalTokens')
+        marker = json.dumps(dict(type='custom', customType=REVIEW_KIND)).encode() + b'\n'
+        main = dict(input=8, output=2, totalTokens=10)
+        metrics = {'assistant_reported_tokens': main}
+        merge_review_usage(metrics, marker, fields)
+        self.assertEqual(metrics['diff_reviewer_attempts'], 1)
+        self.assertEqual(metrics['assistant_reported_tokens'], dict.fromkeys(fields))
+        with self.assertRaises(ValueError):
+            merge_review_usage(metrics, marker * 2, fields)
 
     def test_snapshot_determinism_executable_mode_and_exclusive_output(self):
         with tempfile.TemporaryDirectory() as root:

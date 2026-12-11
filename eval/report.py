@@ -60,7 +60,8 @@ def report(records):
     if not isinstance(task_ids, list) or len(set(task_ids)) != len(task_ids):
         raise ValueError('invalid task ID list')
     enabled_arms = tuple(header.get('arms', ARMS))
-    if enabled_arms not in (ARMS, ('stock',), ('stock', 'compaction_hint'), ('stock', 'behavior_probe')):
+    if enabled_arms not in (ARMS, ('stock',), ('stock', 'compaction_hint'), ('stock', 'behavior_probe'),
+                            ('stock', 'diff_reviewer')):
         raise ValueError('unsupported experiment arms')
     pairs = {(task, n): {} for task in task_ids for n in range(1, repetitions + 1)}
     for row in runs:

@@ -12,6 +12,39 @@ import time
 MAX_BYTES = 80 * 1024 * 1024
 MAX_MEMBERS = 30000
 BEHAVIOR_PROBE = Path(__file__).resolve().parent / 'candidates/behavior-probe.ts'
+DIFF_REVIEWER = Path(__file__).resolve().parent / 'candidates/diff-reviewer.ts'
+REVIEW_KIND = 'reins-diff-reviewer'
+
+
+def validate_reviewer_plan(tasks, evidence, model, thinking, seconds):
+    if not 2 <= len(tasks) <= 3 or not any(t['id'] == 'pytest-dev__pytest-10356' for t in tasks):
+        raise ValueError('review pairs require two or three tasks including Pytest')
+    for task in tasks:
+        expected = (task['archive_sha256'], hashlib.sha256(task['prompt'].encode()).hexdigest(), model, thinking, seconds)
+        rows = [r for r in evidence if r['task'] == task['id']]
+        if len(rows) != 2 or len({r['batch_sha256'] for r in rows}) != 2:
+            raise ValueError('two independent stock batches are required')
+        for row in rows:
+            if (tuple(row[k] for k in ('archive_sha256', 'prompt_sha256', 'model', 'thinking', 'seconds')) != expected
+                    or row['arm'] != 'stock' or row['status'] != 'grade_failed' or row['failure_category'] != 'partial_fix'
+                    or not all(re.fullmatch(r'[a-f0-9]{64}', row[k]) for k in ('batch_sha256', 'submission_sha256'))):
+                raise ValueError('unmatched reproduced failure')
+
+
+def merge_review_usage(metrics, raw, token_fields):
+    entries = [json.loads(line) for line in raw.split(b'\n') if line]
+    attempts = sum(e.get('type') == 'custom' and e.get('customType') == REVIEW_KIND for e in entries)
+    records = [e.get('usage') or {} for e in entries if e.get('type') == 'usage' and e.get('kind') == REVIEW_KIND]
+    if attempts > 1 or len(records) > attempts:
+        raise ValueError('diff reviewer exceeded its one-attempt limit')
+    metrics['diff_reviewer_attempts'] = attempts
+    component = {key: 0 if attempts == 0 else (records[0].get(key) if records else None) for key in token_fields}
+    if attempts and (type(component['totalTokens']) is not int or component['totalTokens'] <= 0):
+        component = dict.fromkeys(token_fields)
+    metrics['diff_reviewer_reported_tokens'] = component
+    main = metrics['assistant_reported_tokens']
+    metrics['assistant_reported_tokens'] = {key: main[key] + component[key] if type(main.get(key)) is int
+                                           and type(component[key]) is int and component[key] >= 0 else None for key in token_fields}
 
 
 def validate_pair_plan(tasks, evidence, model, thinking, seconds):
@@ -129,21 +162,32 @@ def pack(work, archive, *, allow_git=False):
 
 
 def run_submission(pi, agent, model, thinking, seconds, task, arm, repetition, scratch, env,
-                   archive_root, submission_dir, suite, runtime):
+                   archive_root, submission_dir, suite, runtime, *, review_experiment=False):
     start = time.monotonic()
     row = {'task': task['id'], 'track': suite, 'arm': arm, 'repetition': repetition,
            'status': 'fixture_invalid', 'failure_category': 'fixture_invalid', 'pi_exit_code': None, 'metrics': None}
     try:
         with tempfile.TemporaryDirectory(dir=scratch) as folder:
-            work = Path(folder)
+            root = Path(folder)
+            work = root / 'work' if review_experiment else root
+            if review_experiment:
+                work.mkdir()
+            session = root / 'trial.jsonl'
             archive = archive_root / task['archive']
             if archive.is_symlink() or archive.stat().st_size > MAX_BYTES or sha256(archive) != task['archive_sha256']:
                 return row
             allow_git = suite == 'tbench'
             unpack(archive, work, allow_git=allow_git)
             row['status'] = row['failure_category'] = 'pi_failed'
-            flags = ['--extension', str(BEHAVIOR_PROBE)] if arm == 'behavior_probe' else []
-            argv = [pi, '--agent-dir', str(agent), *runtime.CLEAN_FLAGS, *flags, '--no-approve', '--mode', 'json',
+            flags = list(runtime.CLEAN_FLAGS)
+            if review_experiment:
+                flags.remove('--no-session')
+                flags.extend(['--session', str(session)])
+            if arm == 'behavior_probe':
+                flags.extend(['--extension', str(BEHAVIOR_PROBE)])
+            elif arm == 'diff_reviewer':
+                flags.extend(['--extension', str(DIFF_REVIEWER)])
+            argv = [pi, '--agent-dir', str(agent), *flags, '--no-approve', '--mode', 'json',
                     '--tools', 'read,bash,edit,write', '--model', model, '--thinking', thinking, '--', task['prompt']]
             status, code, stream = runtime.command(argv, work, env, seconds)
             row['pi_exit_code'] = code
@@ -153,6 +197,8 @@ def run_submission(pi, agent, model, thinking, seconds, task, arm, repetition, s
             row['metrics'] = runtime.summarize(stream)
             if code or not row['metrics']['complete']:
                 return row
+            if review_experiment:
+                merge_review_usage(row['metrics'], session.read_bytes(), runtime.TOKEN_FIELDS)
             row['status'] = row['failure_category'] = 'submission_invalid'
             filename = f'{task["id"]}-{repetition}-{arm}.tar'
             digest = pack(work, submission_dir / filename, allow_git=allow_git)

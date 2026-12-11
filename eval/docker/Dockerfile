@@ -21,7 +21,7 @@ RUN apt-get update \
  && pi --version
 WORKDIR /opt/reins
 COPY eval/run.py eval/report.py eval/compaction_trial.py eval/external_trial.py eval/swebench_adapter.py eval/tbench_adapter.py eval/stateful_trial.py eval/compaction.json eval/tasks.json eval/maintenance.json eval/project.json eval/project-long.json eval/upstream.json eval/stateful.json ./eval/
-COPY eval/candidates/compaction-hint.ts eval/candidates/behavior-probe.ts ./eval/candidates/
+COPY eval/candidates/compaction-hint.ts eval/candidates/behavior-probe.ts eval/candidates/diff-reviewer.ts ./eval/candidates/
 COPY prompts/reins-verify.md ./prompts/
 ENV HOME=/tmp/reins-home PI_CODING_AGENT_DIR=/tmp/reins-home/agent PATH=/opt/reins-venv/bin:$PATH
 USER node

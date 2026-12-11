@@ -12,6 +12,7 @@
 !eval/candidates/
 !eval/candidates/compaction-hint.ts
 !eval/candidates/behavior-probe.ts
+!eval/candidates/diff-reviewer.ts
 !eval/tasks.json
 !eval/maintenance.json
 !eval/project.json

@@ -217,6 +217,48 @@ def behavior_probe(root, pi):
     print('PASS: explicit behavior probe activates only for an order-sensitive prompt')
 
 
+def fresh_diff_reviewer(root, pi, *, changed):
+    prompt = 'Update the public behavior while preserving compatibility.'
+    reviewer_calls = []
+    agent_calls = []
+
+    def route(body, _n):
+        if not body.get('tools'):
+            reviewer_calls.append(body)
+            assert len(reviewer_calls) == 1, 'unexpected second review'
+            messages = body['messages']
+            assert [m['role'] for m in messages if m['role'] not in ('system', 'developer')] == ['user']
+            serialized = json.dumps(messages)
+            assert prompt in serialized and 'module.py' in serialized and '+VALUE = 2' in serialized
+            assert 'old assistant transcript marker' not in serialized
+            return text_reply('ISSUE: Verify a concrete caller after this change.')
+        agent_calls.append(body)
+        n = len(agent_calls)
+        if changed and n in (1, 3):
+            if n == 3:
+                assert 'concrete caller' in json.dumps(body['messages'])
+            return tool_reply('write', {'path': 'module.py', 'content': f'VALUE = {n + 1}\n'}, f'change_{n}')
+        return text_reply('old assistant transcript marker')
+
+    with model_stub(route) as (url, _requests):
+        cli, project, env = context(root, url, pi)
+        (project / 'module.py').write_text('VALUE = 1\n')
+        archive = root / 'example.tar'
+        task = {'id': 'example', 'archive': archive.name, 'archive_sha256': pack(project, archive), 'prompt': prompt}
+        scratch, subs = root / 'scratch', root / 'submissions'
+        scratch.mkdir()
+        subs.mkdir()
+        row = run_submission(pi, Path(cli[2]), 'runtime/stub', 'off', 25, task, 'diff_reviewer', 1,
+                             scratch, env, root, subs, 'swebench', runner, review_experiment=True)
+        assert row['status'] == 'submitted', row
+        assert len(reviewer_calls) == int(changed), row
+        assert len(agent_calls) == (4 if changed else 1), row
+        assert row['metrics']['diff_reviewer_attempts'] == int(changed), row
+        assert row['metrics']['diff_reviewer_reported_tokens']['totalTokens'] == (43 if changed else 0), row
+        assert row['metrics']['assistant_reported_tokens']['totalTokens'] == (215 if changed else 43), row
+    print(f'PASS: clean skip or fresh reviewer with hard one-attempt cap (changed={changed})')
+
+
 def main():
     pi = shutil.which(os.environ.get('PI_BIN', 'pi'))
     if not pi:
@@ -233,6 +275,8 @@ def main():
             graded_trial(root / f'graded-{arm}', pi, arm)
         graded_trial(root / 'graded-incorrect', pi, 'stock', correct=False)
         behavior_probe(root / 'behavior-probe', pi)
+        fresh_diff_reviewer(root / 'review-clean', pi, changed=False)
+        fresh_diff_reviewer(root / 'review-changed', pi, changed=True)
     print('PASS: full compaction runner accepts the correct value and rejects a distractor despite a visible check marker')
     print('PASS: opt-in hint only on a resumed request after long tool output was compacted')
     print('PASS: 3/3 hard-killed Pi parents did not stop a live child; reopened context lacked its late result')

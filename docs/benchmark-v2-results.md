@@ -1,5 +1,7 @@
 # Benchmark v2 — stock screening and gated experiment
 
+This page records the first v2 round. See [the Xarray stock expansion and paired diff-reviewer experiment](diff-reviewer-experiment.md) for the follow-up.
+
 ## Stock calibration
 
 Pi 1.9.1, `openai/gpt-6.2-sol`, medium reasoning, one dev repeat per task. Track 3 is a previous separate authenticated batch. Track 1 and 2 ran through a public-only runner and a distinct credential-free grader. Token figures are Pi-reported totals, including cache reads and, for Track 3, the summary requests; they do not estimate subscription burn.

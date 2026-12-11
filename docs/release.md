@@ -4,7 +4,7 @@ Experimental Pi Package `0.1.0`. The scope of this first release is a measured, 
 
 - [x] Check `pi-package` keyword and explicit resource metadata against Pi 1.9.1.
 - [x] Real Pi install, discovery, disable and removal in a disposable profile.
-- [x] Real Pi Git install, unpinned update, pinned reconciliation, rollback across two tags and removal via local URL rewrite. No public installation claim.
+- [x] Real Pi Git install, unpinned update, pinned reconciliation, rollback across two local test tags and removal via local URL rewrite. This smoke test is distinct from the public-remote verification below.
 - [x] Confirm no bundled provider, external libraries, vendored source, or install scripts; MIT license and third-party reference notice included.
 - [x] Build `.reins/pi-reins-0.1.0.tgz`, verify its exact five-file payload, and install/discover/remove the extracted archive in an empty Pi profile. SHA-256: `3f45061333542ab13cf7b99cb3e23950878d56e324441a4bf0d85e4f70dabd87`. No auth, eval logs, test fixtures or original brief in the npm artifact; publication stays disabled with `private: true`.
 - [x] No modification of Pi core or the normal profile.
@@ -18,3 +18,7 @@ Experimental Pi Package `0.1.0`. The scope of this first release is a measured, 
 - [x] Push the reviewed source and tag `v0.1.0` in the approved public repository. The remote uses Git SHA-256; the staged tree was checked byte-for-byte against the initial local SHA-1 tree before the matching SHA-256 commit was published.
 - [x] From a clean Pi 1.9.1 profile, install from the actual public remote, update `841aee6` → `07f6bfc`, filter out and restore the prompt, roll back to `v0.1.0`, confirm a pinned update does not advance it, and remove it.
 - [x] Publish the GitHub [experimental prerelease](https://github.com/nameplz/pi-reins/releases/tag/v0.1.0) and attach only the verified five-file archive. npm publication was not requested and remains disabled.
+
+## Follow-up preflight (unreleased)
+
+The [diff-reviewer follow-up](diff-reviewer-experiment.md) is an evaluation-only change. `npm pack --dry-run --json` still lists only `LICENSE`, `NOTICE.md`, `README.md`, `package.json`, and `prompts/reins-verify.md`. The published tag and archive are unchanged. `npm test` (33), `npm run test:pi`, `npm run test:runtime`, and `npm run test:catalog` (42 public entries, no real credentials) passed. Both public external benchmark manifests passed the field allowlist and were unchanged in this follow-up. Before any new external release, recheck the exact Git tree as well as the package archive, recheck license/account terms, and obtain owner approval for that release. Do not publish private fixtures, graders, credentials, raw transcripts, or the original brief.
