@@ -1,6 +1,6 @@
 # Benchmark v2 — stock screening and gated experiment
 
-This page records the first v2 round. See [the Xarray stock expansion and paired diff-reviewer experiment](diff-reviewer-experiment.md) for the follow-up.
+This page records the first v2 round. Follow-ups: [Xarray stock expansion and diff reviewer](diff-reviewer-experiment.md), [independent contract check](contract-check-experiment.md), and [multi-compaction stateful stock screen](stateful-round4-results.md).
 
 ## Stock calibration
 

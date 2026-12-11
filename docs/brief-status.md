@@ -11,6 +11,10 @@ The public package is an experimental release, not a demonstrated adaptive impro
 | Distribution, docs and licensing | [README](../README.md), [release procedures and checks](release.md), [MIT](../LICENSE), [NOTICE](../NOTICE.md). GitHub `v0.1.0` install, update, pinned rollback, disable, and removal were tested. | npm remains private; no new public release is requested by the latest experiments. |
 | Subscription compatibility | Pi's official interactive OpenAI OAuth, model selection, tool-assisted inference, logout; separate clean public catalog test. No Codex CLI or independent OAuth client. | Natural token renewal needs observation when legitimately due. No forced expiry, token copying, or unofficial provider APIs. |
 
+## Round 4: multi-compaction stock screen
+
+[Stock Pi passed 3/3 new stateful Dev tasks](stateful-round4-results.md) despite six manual compactions and observed long tool outputs. No functional failure qualified for confirmation or a candidate experiment. No holdout or package change.
+
 ## Round 3: independent contract check
 
 [Offline diagnosis and the live comparison](contract-check-experiment.md) distinguish narrow tests from independent checks of public behavior. Loopback validation passed, including the retry-token accounting repair. The completed live Dev batch had 0/4 stock and 0/4 candidate passes, with one counterexample prompt per candidate trial. The gate blocked holdout and release changes. Next, establish a reproducible functional failure on a stateful workflow before designing another intervention.
