@@ -1,0 +1,22 @@
+[
+  {
+    "id": "reject-invalid-trial-identity",
+    "split": "dev",
+    "editable": [
+      "eval/report.py"
+    ],
+    "prompt": "Fix the results report so malformed trial identities cannot be paired with real runs. In eval/report.py, explicit task_ids and inferred task IDs must be non-empty strings, and each run repetition must be an actual integer (not a boolean or float). Preserve support for legacy reports without task_ids, valid complete reports, and partial reports. Modify only eval/report.py.",
+    "visible": "from eval.report import report\ndef sample():\n    return [{'type':'experiment','model':'test','split':'dev','task_ids':['billing'],'repeats':1,'planned_runs':2},\n            {'task':'billing','repetition':True,'arm':'stock','status':'pass','pi_seconds':1,'metrics':{}}]\ntry:\n    report(sample())\nexcept ValueError:\n    pass\nelse:\n    raise AssertionError('a boolean repetition is not trial 1')",
+    "grade": "for invalid in (1.0, -1, 0, 2, '1', None):\n    rows = sample()\n    rows[1]['repetition'] = invalid\n    try:\n        report(rows)\n    except ValueError:\n        pass\n    else:\n        raise AssertionError(invalid)\nfor invalid in ('', 3, None, [], {}):\n    for legacy in (False, True):\n        rows = sample()\n        rows[0]['task_ids'] = [invalid]\n        rows[1].update(task=invalid, repetition=1)\n        if legacy:\n            del rows[0]['task_ids']\n        try:\n            report(rows)\n        except ValueError:\n            pass\n        else:\n            raise AssertionError(invalid)\nrows = sample()\nrows[1]['repetition'] = 1\nassert report(rows)['decision'] == 'incomplete_or_interrupted'\ndel rows[0]['task_ids']\nassert report(rows)['observed_runs'] == 1\nrows.append(dict(rows[1], arm='template'))\nassert report(rows)['complete_pairs'] == 1"
+  },
+  {
+    "id": "explain-missing-token-telemetry",
+    "split": "dev",
+    "editable": [
+      "eval/run.py"
+    ],
+    "prompt": "Add usage coverage to eval/run.py so incomplete provider telemetry is visible without estimating missing usage. summarize should return an assistant_usage_coverage object with messages (number of completed assistant messages) and reported (number whose usage.totalTokens is a positive integer, excluding booleans). Preserve the existing assistant_reported_tokens semantics: totals must remain null if any assistant message lacks valid total usage, never sum streaming updates or user messages, and preserve normal totals when all messages report usage. Modify only eval/run.py.",
+    "visible": "import json\nfrom eval.run import summarize\ndef output(*usage):\n    rows = [{'type':'session'}]\n    for item in usage:\n        rows.append({'type':'message_end','message':{'role':'assistant','usage':item,'stopReason':'stop'}})\n    rows += [{'type':'message_update','usage':{'totalTokens':999}},\n             {'type':'message_end','message':{'role':'user','usage':{'totalTokens':999}}},\n             {'type':'agent_settled','aborted':False}]\n    return summarize(b''.join(json.dumps(r).encode()+b'\\n' for r in rows))\nresult = output({'totalTokens':10}, None)\nassert result['assistant_usage_coverage'] == {'messages':2,'reported':1}\nassert result['assistant_reported_tokens']['totalTokens'] is None",
+    "grade": "assert output()['assistant_usage_coverage'] == {'messages':0,'reported':0}\nassert output({'totalTokens':True},{'totalTokens':0},{'totalTokens':-1},{'totalTokens':1.5}, {})['assistant_usage_coverage'] == {'messages':5,'reported':0}\nresult = output({'totalTokens':3,'input':2},{'totalTokens':5,'input':4})\nassert result['assistant_usage_coverage'] == {'messages':2,'reported':2}\nassert result['assistant_reported_tokens']['totalTokens'] == 8\nassert result['assistant_reported_tokens']['input'] == 6\nassert result['assistant_reported_tokens']['cacheRead'] is None"
+  }
+]

@@ -1,0 +1,29 @@
+[
+  {
+    "id": "click-context-settings",
+    "split": "dev",
+    "archive": "click.tar",
+    "archive_sha256": "f4c192a4a3bc6f7c67b3f6bf8c4deb2809a8150114b007fd802173816dcae05c",
+    "source_commit": "dd149eb3129d887a22202c3fafa5ceb0e0d7018d",
+    "editable": [
+      "src/click/testing.py"
+    ],
+    "prompt": "Add an optional keyword-only context_settings mapping to Click's CliRunner.invoke. Pass its entries to Command.main to configure the command's Click Context without forwarding the mapping as a single context keyword. This also has to support a Context color entry independent of the runner's own color option. Preserve existing extra kwargs, runner behavior, and command defaults when no settings are provided. Document the new parameter in invoke. Edit only src/click/testing.py.",
+    "visible": "import sys\nsys.path.insert(0, 'src')\nimport click\nfrom click.testing import CliRunner\n@click.command()\n@click.pass_context\ndef demo(ctx):\n    click.echo(ctx.obj)\nresult = CliRunner().invoke(demo, context_settings={'obj': 'new context'})\nassert (result.exit_code, result.output) == (0, 'new context\\n')",
+    "grade": "assert CliRunner().invoke(demo, obj='existing').output == 'existing\\n'\nassert CliRunner().invoke(demo).exit_code == 0\n@click.command(context_settings={'color': False})\n@click.pass_context\ndef override(ctx):\n    click.echo(str(ctx.color))\nr = CliRunner().invoke(override, color=False, context_settings={'color': True})\nassert r.exit_code == 0 and r.output == 'True\\n'\nassert CliRunner().invoke(override).output == 'False\\n'"
+  },
+  {
+    "id": "packaging-syntax-error-details",
+    "split": "dev",
+    "archive": "packaging.tar",
+    "archive_sha256": "9300551371b361a325db49a5e2bd8c5cd75be5059244e474314d6fa846c6d1d1",
+    "source_commit": "46167dcdb1c8ae42c2dd72d3fdb91564be65a0db",
+    "editable": [
+      "src/packaging/markers.py",
+      "src/packaging/requirements.py"
+    ],
+    "prompt": "Expose structured parse details on packaging.InvalidMarker and InvalidRequirement in their public modules: message (parser message without source display), source (original input), and span (parser start/end indices). Retain existing exception messages and chaining. A manually constructed exception and other non-parser failures should have message equal to str(error), and source and span None. Preserve these attributes if an exception is pickled and loaded. Edit only src/packaging/markers.py and src/packaging/requirements.py.",
+    "visible": "import sys\nsys.path.insert(0, 'src')\nfrom packaging.requirements import InvalidRequirement, Requirement\ntry:\n    Requirement('name[bar')\nexcept InvalidRequirement as err:\n    assert err.source == 'name[bar' and err.span == (4, 8)\n    assert str(err).startswith(err.message + '\\n')\nelse:\n    raise AssertionError('expected invalid requirement')",
+    "grade": "import pickle\nfrom packaging.markers import InvalidMarker, Marker\ndef expect_error(fn, text, kind):\n    try:\n        fn(text)\n    except kind as err:\n        return err\n    raise AssertionError('expected parser error')\nm = expect_error(Marker, 'os_name == \"C:\\\\\"', InvalidMarker)\nassert m.source == 'os_name == \"C:\\\\\"' and m.span == (11, 16) and m.message == 'Invalid quoted string'\nr = expect_error(Requirement, 'name[bar', InvalidRequirement)\nfor err in (m, r):\n    restored = pickle.loads(pickle.dumps(err))\n    assert (restored.message, restored.source, restored.span, str(restored)) == (err.message, err.source, err.span, str(err))\nfor err in (InvalidMarker('custom'), InvalidRequirement('custom'), expect_error(Requirement, 'demo===x,y', InvalidRequirement)):\n    assert err.source is None and err.span is None and err.message == str(err)\nassert Requirement('example>=1').name == 'example'"
+  }
+]

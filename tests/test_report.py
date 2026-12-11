@@ -29,6 +29,18 @@ class ReportTests(unittest.TestCase):
         self.assertIsNone(output['arms']['stock']['assistant_reported_tokens']['cacheRead'])
         json.dumps(output, allow_nan=False)
 
+    def test_stock_observation_does_not_fabricate_a_comparison(self):
+        header, *runs = example()
+        header.update(arms=['stock'], planned_runs=2, suite='project', source_commit='pinned-fixture')
+        stock = [r for r in runs if r['arm'] == 'stock']
+        output = report([header, *stock])
+        self.assertEqual(output['decision'], 'baseline_observed_no_candidate_comparison')
+        self.assertEqual(output['per_task']['rates-export']['runs'], 2)
+        self.assertNotIn('paired_verification_wins', output)
+        self.assertEqual(report([header, stock[0]])['decision'], 'incomplete_or_interrupted')
+        with self.assertRaises(ValueError):
+            report([header, *runs])
+
     def test_incomplete_and_aborted_trials_cannot_pass(self):
         rows = list(example())
         result = report(rows[:-1])
@@ -54,6 +66,32 @@ class ReportTests(unittest.TestCase):
             if row['arm'] == 'template':
                 row['metrics']['assistant_reported_tokens']['totalTokens'] = 122
         self.assertEqual(report(rows)['decision'], 'inspect_usage_before_advancing')
+
+    def test_compaction_baseline_requires_repeated_exposed_functional_failures(self):
+        header, *runs = example()
+        header.update(arms=['stock'], planned_runs=3, repeats=3, suite='compaction')
+        stock = [dict(r, status='grade_failed') for r in runs if r['arm'] == 'stock']
+        stock.append(dict(stock[0], repetition=3, status='pass'))
+        for row in stock:
+            row['metrics']['diagnostic_absent_after_compact'] = True
+        self.assertEqual(report([header, *stock])['decision'], 'compaction_failure_reproduced')
+        stock[1]['metrics']['diagnostic_absent_after_compact'] = False
+        self.assertEqual(report([header, *stock])['decision'], 'baseline_observed_no_candidate_comparison')
+        self.assertEqual(report([header, *stock[:2]])['decision'], 'incomplete_or_interrupted')
+
+    def test_compaction_comparison_requires_exposed_functional_wins(self):
+        rows = list(example())
+        rows[0].update(suite='compaction', arms=['stock', 'compaction_hint'])
+        for row in rows[1:]:
+            row['metrics']['diagnostic_absent_after_compact'] = True
+            if row['arm'] == 'template':
+                row['arm'] = 'compaction_hint'
+            else:
+                row['status'] = 'grade_failed'
+        self.assertEqual(report(rows)['paired_exposed_functional_wins'], 2)
+        self.assertEqual(report(rows)['decision'], 'pilot_gate_passed_not_a_default_change')
+        rows[-1]['metrics']['diagnostic_absent_after_compact'] = False
+        self.assertEqual(report(rows)['decision'], 'do_not_advance')
 
     def test_rejects_duplicates_and_invalid_duration(self):
         rows = list(example())

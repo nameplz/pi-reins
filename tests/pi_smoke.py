@@ -19,7 +19,7 @@ from run import VISIBLE_PASS, clean_env, events, run_one, summarize  # noqa: E40
 
 
 @contextmanager
-def model_stub():
+def model_stub(route=None):
     requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -48,6 +48,8 @@ def model_stub():
                     delta = {'role': 'assistant', 'tool_calls': [{'index': 0, 'id': f'call_{tool_turns}',
                         'type': 'function', 'function': {'name': tool, 'arguments': json.dumps(args)}}]}
                     finish = 'tool_calls'
+            if route is not None:
+                delta, finish = route(body, len(requests))
             chunk = {'id': 'stub', 'object': 'chat.completion.chunk', 'created': 1, 'model': 'stub',
                      'choices': [{'index': 0, 'delta': delta, 'finish_reason': finish}],
                      'usage': {'prompt_tokens': 40, 'completion_tokens': 3, 'total_tokens': 43}}

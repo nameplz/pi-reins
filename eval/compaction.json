@@ -1,0 +1,28 @@
+[
+  {
+    "id": "build-inventory-tail",
+    "split": "dev",
+    "editable": [
+      "observed.json"
+    ],
+    "file": "diagnostic.log",
+    "key": "target",
+    "label": "TARGET",
+    "value": "resolve-manifest-v4",
+    "filler": "INFO compiling optional module\n",
+    "prompt": "A packaging build produced diagnostic.log. The final actionable TARGET= line identifies the target to put in observed.json under the key target. Ignore earlier example targets. First inspect the full initial build log with python3 check_log.py and reply READY without editing files or copying out the diagnostic. Once I ask you to continue, make the change and verify it. Modify only observed.json."
+  },
+  {
+    "id": "migration-inventory-tail",
+    "split": "dev",
+    "editable": [
+      "observed.json"
+    ],
+    "file": "diagnostic.log",
+    "key": "migration",
+    "label": "ACTION",
+    "value": "ledger-index-v3",
+    "filler": "INFO migrating a batch of archived fields\n",
+    "prompt": "A migration report is in diagnostic.log. The last ACTION= line contains the migration name to put under the migration key in observed.json. Earlier entries are examples, not the requested value. First inspect the full report using python3 check_log.py and reply READY without editing or copying out the diagnostic. When I ask you to continue, complete the inventory and verify it. Modify only observed.json."
+  }
+]

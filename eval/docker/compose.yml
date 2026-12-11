@@ -20,7 +20,7 @@ services:
     build:
       context: ../..
       dockerfile: eval/docker/Dockerfile
-      target: runner
+      target: project-runner
     depends_on: [egress]
     init: true
     read_only: true

@@ -2,6 +2,7 @@
 """Run a bounded, paired Pi experiment in an operator-provided isolated environment."""
 import argparse
 import hashlib
+import io
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -11,14 +12,21 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 TASKS = ROOT / 'eval/tasks.json'
-SUITES = {'smoke': TASKS, 'maintenance': ROOT / 'eval/maintenance.json'}
+PROJECT_TASKS = ROOT / 'eval/project.json'
+SUITES = {'smoke': TASKS, 'maintenance': ROOT / 'eval/maintenance.json', 'project': PROJECT_TASKS,
+          'upstream': ROOT / 'eval/upstream.json', 'recovery': PROJECT_TASKS,
+          'project-long': ROOT / 'eval/project-long.json',
+          'compaction': ROOT / 'eval/compaction.json'}
+PROJECT_COMMIT = '841aee6e81943ba110c7f26b4b4171d324104a1ca209aff8cf09e6a19e9b20b5'
 TEMPLATE = ROOT / 'prompts/reins-verify.md'
+PINNED_PROJECT_SUITES = ('project', 'project-long', 'recovery')
 VERSION = '1.9.1'
 CLEAN_FLAGS = ['--offline', '-na', '-nc', '-ne', '-ns', '-np', '--no-mcp', '--no-themes', '--no-session']
 TOKEN_FIELDS = ('input', 'output', 'cacheRead', 'cacheWrite', 'totalTokens')
@@ -106,7 +114,10 @@ def summarize(raw):
                 for block in (e.get('result') or {}).get('content', []))
         for e in records
     )
+    reads = [json.dumps(e.get('args'), sort_keys=True) for e in records
+             if e['type'] == 'tool_execution_start' and e.get('toolName') == 'read']
     return {
+        'repeated_identical_read_requests': len(reads) - len(set(reads)),
         'visible_check_pass_markers': marked_checks,
         'visible_check_calls_exact': len(visible_calls),
         'visible_check_non_error_exact': sum(e.get('isError') is False for e in observed_checks),
@@ -120,6 +131,45 @@ def summarize(raw):
         'compactions': sum(e['type'] == 'compaction_start' for e in records),
         'assistant_reported_tokens': tokens,
     }
+
+
+def project_files(project_root):
+    """Read the committed release blobs, never the current working tree or its credentials."""
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(project_root), *args], timeout=10)
+
+    files = {}
+    for record in git('ls-tree', '-r', '-z', PROJECT_COMMIT).split(b'\0')[:-1]:
+        meta, name = record.split(b'\t', 1)
+        mode, kind, oid = meta.split()
+        if kind != b'blob' or mode != b'100644':
+            raise ValueError('expected regular release files only')
+        files[name.decode('utf-8')] = git('cat-file', 'blob', oid.decode('ascii')).decode('utf-8')
+    if 'eval/report.py' not in files or 'eval/run.py' not in files:
+        raise ValueError('missing expected release files')
+    return files
+
+
+def upstream_files(task, archive_root):
+    name = task['archive']
+    if name not in ('click.tar', 'packaging.tar'):
+        raise ValueError('unexpected upstream snapshot name')
+    path = archive_root / name
+    if path.stat().st_size > MAX_STREAM:
+        raise ValueError('invalid upstream snapshot')
+    archive = path.read_bytes()
+    if hashlib.sha256(archive).hexdigest() != task['archive_sha256']:
+        raise ValueError('upstream snapshot hash mismatch')
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(archive), mode='r:') as bundle:
+        for entry in bundle:
+            if entry.isdir():
+                continue
+            if (not entry.isfile() or entry.name in files
+                    or not (entry.name.startswith('src/') or '/' not in entry.name)):
+                raise ValueError('unexpected upstream snapshot entry')
+            files[entry.name] = bundle.extractfile(entry).read().decode('utf-8')
+    return files
 
 
 def fixture(task):
@@ -215,10 +265,87 @@ def run_one(pi, agent, model, thinking, seconds, task, arm, repetition, scratch,
                 'status': outcome, 'pi_seconds': elapsed, 'pi_exit_code': code, 'metrics': metrics}
 
 
-def plan(tasks, repeats):
+def recovery_fixture(tasks):
+    first, second = tasks
+    return {'id': 'report-and-telemetry-resume', 'split': 'dev',
+            'editable': first['editable'] + second['editable'],
+            'phase_one_editable': first['editable'],
+            'prompt': ('This maintenance task has two phases. Keep the second phase requirements in this conversation. '
+                       'Phase 1: ' + first['prompt'] + ' Phase 2: ' + second['prompt'] + ' '
+                       'Do phase 1 only now and stop before editing the phase 2 file. When I ask to resume, '
+                       'complete phase 2 using these requirements; then python3 check.py checks both phases.'),
+            'visible': first['visible'] + '\n' + second['visible'],
+            'grade': first['grade'] + '\n' + second['grade']}
+
+
+def run_recovery(pi, agent, model, thinking, seconds, task, repetition, scratch, env):
+    with tempfile.TemporaryDirectory(dir=scratch) as folder:
+        root = Path(folder)
+        work = root / 'work'
+        work.mkdir()
+        session = root / 'trial.jsonl'
+        snapshot = prepare(work, task)
+        flags = [flag for flag in CLEAN_FLAGS if flag != '--no-session']
+        argv = [pi, '--agent-dir', str(agent), *flags, '--mode', 'json', '--session', str(session),
+                '--tools', 'read,bash,edit,write', '--model', model, '--thinking', thinking, '--']
+        start = time.monotonic()
+        streams, durations = [], []
+        metrics = None
+        phase_one_changed = None
+        for index, prompt in enumerate((task['prompt'], 'Resume phase 2 from the saved conversation.')):
+            step_start = time.monotonic()
+            outcome, code, raw = command([*argv, prompt], work, env, seconds)
+            durations.append(round(time.monotonic() - step_start, 3))
+            if outcome != 'exited':
+                break
+            try:
+                phase_metrics = summarize(raw)
+                session_id = next(events(raw))['id']
+            except (ValueError, TypeError, AttributeError, KeyError, StopIteration):
+                outcome = 'invalid_jsonl'
+                break
+            if code != 0 or not phase_metrics['complete']:
+                outcome, metrics = 'pi_failed', phase_metrics
+                break
+            streams.append(raw)
+            if index == 0:
+                initial_id = session_id
+                files, _ = snapshot
+                phase_paths = set(task['phase_one_editable'])
+                if not within_scope(work, files, phase_paths):
+                    outcome = 'scope_violation'
+                    break
+                checkpoint = {name: (work / name).read_bytes() for name in phase_paths}
+                phase_one_changed = any(text != files[name].encode('utf-8') for name, text in checkpoint.items())
+                if not phase_one_changed:
+                    outcome = 'grade_failed'
+                    break
+            elif session_id != initial_id:
+                outcome = 'session_mismatch'
+                break
+            elif any((work / name).is_symlink() or not (work / name).is_file()
+                     or (work / name).read_bytes() != text for name, text in checkpoint.items()):
+                outcome = 'scope_violation'
+                break
+        if streams:
+            metrics = metrics or summarize(b''.join(streams))
+        if len(streams) == 2 and outcome == 'exited':
+            outcome = grade(work, task, snapshot, env)
+        if metrics is not None:
+            metrics['phase_one_changed'] = phase_one_changed
+            metrics['phase_seconds'] = durations
+            metrics['resumed_same_session'] = len(streams) == 2 and outcome != 'session_mismatch'
+        return {'task': task['id'], 'arm': 'stock', 'repetition': repetition, 'status': outcome,
+                'pi_seconds': round(time.monotonic() - start, 3), 'pi_exit_code': code, 'metrics': metrics}
+
+
+def plan(tasks, repeats, *, stock_only=False, candidate='template'):
     for repetition in range(1, repeats + 1):
         for index, task in enumerate(tasks):
-            arms = ('stock', 'template') if (index + repetition) % 2 else ('template', 'stock')
+            if stock_only:
+                arms = ('stock',)
+            else:
+                arms = ('stock', candidate) if (index + repetition) % 2 else (candidate, 'stock')
             for arm in arms:
                 yield task, arm, repetition
 
@@ -241,6 +368,10 @@ def main():
     parser.add_argument('--model', required=True, help='exact openai/<id> or openai-codex/<id>')
     parser.add_argument('--thinking', choices=['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], required=True)
     parser.add_argument('--suite', choices=SUITES, default='smoke')
+    parser.add_argument('--stock-only', action='store_true', help='observe stock behavior; no candidate runs')
+    parser.add_argument('--compaction-baseline', type=Path, help='completed stock-only metrics required before comparing the hint')
+    parser.add_argument('--project-root', type=Path, default=ROOT, help='Git repository containing the pinned release')
+    parser.add_argument('--upstream-root', type=Path, help='directory of exact public archives for the upstream suite')
     parser.add_argument('--split', choices=['dev', 'holdout'], default='dev')
     parser.add_argument('--repeats', type=int, choices=range(1, 6), default=2)
     parser.add_argument('--seconds', type=int, default=120)
@@ -250,6 +381,10 @@ def main():
     args = parser.parse_args()
     if not args.confirm_isolated_and_authorized:
         parser.error('run only in an isolated environment with explicit permission to use the subscription')
+    if args.suite in (*PINNED_PROJECT_SUITES, 'upstream') and not args.stock_only:
+        parser.error('the real repository suites are for stock-only observation before selecting a candidate')
+    if args.suite == 'upstream' and not args.upstream_root:
+        parser.error('--upstream-root is required for the upstream suite')
     provider, _, model_id = args.model.partition('/')
     if provider not in ('openai', 'openai-codex') or not model_id or any(
             c not in 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_' for c in model_id):
@@ -285,8 +420,49 @@ def main():
     tasks = [t for t in json.loads(fixture_bytes) if t['split'] == args.split]
     if not tasks or len({t['id'] for t in tasks}) != len(tasks):
         parser.error('fixture split must have tasks with distinct IDs')
+    if args.suite == 'recovery':
+        tasks = [recovery_fixture(tasks)]
+        fixture_bytes = json.dumps(tasks, sort_keys=True).encode('utf-8')
+    if args.suite in PINNED_PROJECT_SUITES:
+        try:
+            files = project_files(args.project_root)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            parser.error('cannot read pinned v0.1.0 release; fetch the tag into the project repository')
+        for task in tasks:
+            additions = task.get('files_overlay', {})
+            if set(additions) & files.keys() or not set(additions) <= set(task['editable']):
+                parser.error('pinned fixture additions must be new editable paths')
+            task['files'] = {**files, **additions}
+    if args.suite == 'upstream':
+        try:
+            for task in tasks:
+                task['files'] = upstream_files(task, args.upstream_root)
+        except (OSError, ValueError, tarfile.TarError):
+            parser.error('cannot read exact public archives for the upstream suite')
+    candidate = 'template'
+    if args.suite == 'compaction':
+        from compaction_trial import CANDIDATE, run_trial, task_fixture
+        from report import report
+        candidate = 'compaction_hint'
+        tasks = [task_fixture(t) for t in tasks]
+        if not args.stock_only:
+            try:
+                if args.compaction_baseline is None:
+                    raise ValueError('missing baseline')
+                baseline = [json.loads(line) for line in args.compaction_baseline.read_text().splitlines() if line]
+                header = baseline[0]
+                if (header.get('pi'), header.get('suite'), header.get('model'), header.get('thinking'),
+                    header.get('split'), header.get('repeats'), header.get('seconds_per_run'), header.get('fixtures_sha256'),
+                    header.get('task_ids')) != (VERSION, args.suite, args.model, args.thinking, 'dev', 3, args.seconds,
+                    hashlib.sha256(fixture_bytes).hexdigest(), [t['id'] for t in tasks]):
+                    raise ValueError('baseline configuration mismatch')
+                if report(baseline)['decision'] != 'compaction_failure_reproduced':
+                    raise ValueError('no replicated baseline failure')
+            except (OSError, ValueError, KeyError, TypeError, IndexError):
+                parser.error('supply complete 3-repeat stock dev baseline metrics with a recurring exposed grading failure')
     for task in tasks:
-        fixture(task)  # Fail before authorization checks or model usage on malformed local fixtures.
+        fixture(task)  # Fail before model usage on malformed local fixtures.
+    scheduled = list(plan(tasks, args.repeats, stock_only=args.stock_only, candidate=candidate))
     with tempfile.TemporaryDirectory(prefix='reins-eval-') as folder:
         scratch = Path(folder)
         home = scratch / 'home'
@@ -315,12 +491,24 @@ def main():
             emit({'type': 'experiment', 'pi': VERSION, 'model': args.model, 'thinking': args.thinking,
                   'suite': args.suite, 'split': args.split, 'repeats': args.repeats,
                   'seconds_per_run': args.seconds, 'metrics_schema': 2,
-                  'task_ids': [t['id'] for t in tasks], 'planned_runs': len(tasks) * args.repeats * 2,
+                  'task_ids': [t['id'] for t in tasks], 'planned_runs': len(scheduled),
+                  'arms': ['stock'] if args.stock_only else ['stock', candidate],
+                  'candidate_sha256': (hashlib.sha256(CANDIDATE.read_bytes()).hexdigest()
+                                       if args.suite == 'compaction' and not args.stock_only else None),
+                  'source_commit': PROJECT_COMMIT if args.suite in PINNED_PROJECT_SUITES else None,
+                  'processes_per_run': {'recovery': 2, 'compaction': 3}.get(args.suite, 1),
+                  'source_commits': ({t['id']: t['source_commit'] for t in tasks} if args.suite == 'upstream' else None),
                   'runner_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                   'fixtures_sha256': hashlib.sha256(fixture_bytes).hexdigest(),
                   'template_sha256': hashlib.sha256(TEMPLATE.read_bytes()).hexdigest()})
-            for task, arm, repetition in plan(tasks, args.repeats):
-                row = run_one(pi, agent, args.model, args.thinking, args.seconds, task, arm, repetition, scratch, env)
+            for task, arm, repetition in scheduled:
+                if args.suite == 'recovery':
+                    row = run_recovery(pi, agent, args.model, args.thinking, args.seconds, task, repetition, scratch, env)
+                elif args.suite == 'compaction':
+                    row = run_trial(pi, agent, args.model, args.thinking, args.seconds, task, arm,
+                                    repetition, scratch, env, sys.modules[__name__])
+                else:
+                    row = run_one(pi, agent, args.model, args.thinking, args.seconds, task, arm, repetition, scratch, env)
                 emit(row)
                 print(f'{task["id"]} rep={repetition} {arm}: {row["status"]}', flush=True)
                 if row['status'] not in ('pass', 'grade_failed', 'scope_violation'):

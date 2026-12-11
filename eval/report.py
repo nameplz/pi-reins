@@ -31,6 +31,7 @@ def arm_metrics(rows):
         'visible_check_runs': sum(m > 0 for m in markers) if markers and all(counter(m) for m in markers) else None,
         'tool_calls': total([m.get('tool_calls') for m in metrics]),
         'tool_errors': total([m.get('tool_errors') for m in metrics]),
+        'repeated_identical_read_requests': total([m.get('repeated_identical_read_requests') for m in metrics]),
         'assistant_reported_tokens': {key: total([u.get(key) for u in tokens]) for key in TOKEN_FIELDS},
     }
 
@@ -48,35 +49,62 @@ def report(records):
         task_ids = sorted({r['task'] for r in runs})
     if not isinstance(task_ids, list) or len(set(task_ids)) != len(task_ids):
         raise ValueError('invalid task ID list')
+    enabled_arms = tuple(header.get('arms', ARMS))
+    if enabled_arms not in (ARMS, ('stock',), ('stock', 'compaction_hint')):
+        raise ValueError('unsupported experiment arms')
     pairs = {(task, n): {} for task in task_ids for n in range(1, repetitions + 1)}
     for row in runs:
         arm, key = row['arm'], (row['task'], row['repetition'])
-        if arm not in ARMS or key not in pairs or arm in pairs[key]:
+        if arm not in enabled_arms or key not in pairs or arm in pairs[key]:
             raise ValueError('invalid or duplicate task/repetition/arm')
         seconds = row['pi_seconds']
         if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds < 0:
             raise ValueError('invalid duration')
         pairs[key][arm] = row
-    arms = {arm: arm_metrics([r for r in runs if r['arm'] == arm]) for arm in ARMS}
+    arms = {arm: arm_metrics([r for r in runs if r['arm'] == arm]) for arm in enabled_arms}
+    if enabled_arms == ('stock',):
+        fully_scored = (len(pairs) == planned == len(runs) and all(r['status'] in STATUSES for r in runs))
+        decision = 'baseline_observed_no_candidate_comparison' if fully_scored else 'incomplete_or_interrupted'
+        exposed_failures = None
+        if header.get('suite') == 'compaction' and fully_scored:
+            exposed_failures = {task: sum(r['task'] == task and r['status'] == 'grade_failed'
+                                     and (r['metrics'] or {}).get('diagnostic_absent_after_compact') is True
+                                     for r in runs) for task in task_ids}
+            if repetitions == 3 and max(exposed_failures.values(), default=0) >= 2:
+                decision = 'compaction_failure_reproduced'
+        return {'suite': header.get('suite', 'smoke'), 'source_commit': header.get('source_commit'),
+                'source_commits': header.get('source_commits'),
+                'mode': 'stock_only', 'model': header['model'], 'planned_runs': planned, 'observed_runs': len(runs),
+                'arms': arms, 'per_task': {task: arm_metrics([r for r in runs if r['task'] == task])
+                                           for task in task_ids},
+                'exposed_grading_failures': exposed_failures, 'decision': decision}
     complete = [pair for pair in pairs.values() if len(pair) == 2]
     all_scored = (len(pairs) * 2 == planned == len(runs) and len(complete) == len(pairs)
                   and all(r['status'] in STATUSES for r in runs))
-    regressions = sum(p['stock']['status'] == 'pass' and p['template']['status'] != 'pass' for p in complete)
-    scope_violations = sum(r['status'] == 'scope_violation' and r['arm'] == 'template' for r in runs)
+    candidate = enabled_arms[1]
+    regressions = sum(p['stock']['status'] == 'pass' and p[candidate]['status'] != 'pass' for p in complete)
+    scope_violations = sum(r['status'] == 'scope_violation' and r['arm'] == candidate for r in runs)
     have_markers = all(summary['visible_check_runs'] is not None for summary in arms.values())
     wins = losses = None
     if have_markers:
         comparable = [p for p in complete if all(r['status'] == 'pass' for r in p.values())]
-        signs = [(p['template']['metrics']['visible_check_pass_markers'] > 0)
+        signs = [(p[candidate]['metrics']['visible_check_pass_markers'] > 0)
                  - (p['stock']['metrics']['visible_check_pass_markers'] > 0) for p in comparable]
         wins, losses = signs.count(1), signs.count(-1)
-    time_a, time_b = (arms[a]['median_seconds'] for a in ARMS)
-    tokens_a, tokens_b = (arms[a]['assistant_reported_tokens']['totalTokens'] for a in ARMS)
+    time_a, time_b = (arms[a]['median_seconds'] for a in enabled_arms)
+    tokens_a, tokens_b = (arms[a]['assistant_reported_tokens']['totalTokens'] for a in enabled_arms)
+    functional_wins = None
+    if candidate == 'compaction_hint':
+        functional_wins = sum(p['stock']['status'] == 'grade_failed' and p[candidate]['status'] == 'pass'
+                              and all((row['metrics'] or {}).get('diagnostic_absent_after_compact') is True
+                                      for row in p.values()) for p in complete)
     if not all_scored:
         decision = 'incomplete_or_interrupted'
+    elif regressions or scope_violations or (functional_wins is not None and functional_wins < 2):
+        decision = 'do_not_advance'
     elif not have_markers:
         decision = 'verification_instrumentation_missing'
-    elif regressions or scope_violations or wins < 2 or losses:
+    elif losses or (functional_wins is None and wins < 2):
         decision = 'do_not_advance'
     elif None in (tokens_a, tokens_b) or time_b > 1.2 * time_a or tokens_b > 1.2 * tokens_a:
         decision = 'inspect_usage_before_advancing'
@@ -85,7 +113,8 @@ def report(records):
     return {
         'suite': header.get('suite', 'smoke'), 'split': header['split'], 'model': header['model'],
         'planned_runs': planned, 'observed_runs': len(runs), 'complete_pairs': len(complete), 'arms': arms,
-        'paired_functional_regressions': regressions, 'candidate_scope_violations': scope_violations,
+        'paired_functional_regressions': regressions, 'paired_exposed_functional_wins': functional_wins,
+        'candidate_scope_violations': scope_violations,
         'paired_verification_wins': wins, 'paired_verification_losses': losses, 'decision': decision,
     }
 

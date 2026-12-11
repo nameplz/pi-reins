@@ -1,8 +1,16 @@
 **
 !eval/
 !eval/run.py
+!eval/report.py
+!eval/compaction_trial.py
+!eval/compaction.json
+!eval/candidates/
+!eval/candidates/compaction-hint.ts
 !eval/tasks.json
 !eval/maintenance.json
+!eval/project.json
+!eval/project-long.json
+!eval/upstream.json
 !eval/docker/
 !eval/docker/Dockerfile
 !eval/docker/squid.conf

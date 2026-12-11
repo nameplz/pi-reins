@@ -1,5 +1,8 @@
+import hashlib
+import io
 import json
 from pathlib import Path
+import tarfile
 import sys
 import tempfile
 import unittest
@@ -223,6 +226,9 @@ def render_total(lines):
         plan = [(t['id'], arm, r) for t, arm, r in run.plan(TASKS[:2], 2)]
         self.assertEqual([arm for _, arm, _ in plan],
                          ['stock', 'template', 'template', 'stock', 'template', 'stock', 'stock', 'template'])
+        stock = list(run.plan(TASKS[:2], 3, stock_only=True))
+        self.assertEqual(len(stock), 6)
+        self.assertEqual({a for _, a, _ in stock}, {'stock'})
 
     def test_subprocess_timeout_and_output_limit(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -232,6 +238,29 @@ def render_total(lines):
             with patch.object(run, 'MAX_STREAM', 4096):
                 outcome = run.command([sys.executable, '-c', 'print("x" * 65536)'], folder, env, 5)
             self.assertEqual(outcome[:2], ('output_limit', None))
+
+    def test_upstream_archives_are_checked_without_extracting(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            archive = root / 'click.tar'
+            with tarfile.open(archive, 'w') as bundle:
+                content = b'hello\n'
+                info = tarfile.TarInfo('src/data.py')
+                info.size = len(content)
+                bundle.addfile(info, io.BytesIO(content))
+            task = {'archive': 'click.tar', 'archive_sha256': hashlib.sha256(archive.read_bytes()).hexdigest()}
+            self.assertEqual(run.upstream_files(task, root), {'src/data.py': 'hello\n'})
+            with self.assertRaises(ValueError):
+                run.upstream_files(dict(task, archive_sha256='0' * 64), root)
+            with self.assertRaises(ValueError):
+                run.upstream_files(dict(task, archive='../click.tar'), root)
+
+    def test_recovery_fixture_separates_phase_one_scope(self):
+        tasks = json.loads(run.PROJECT_TASKS.read_text())
+        trial = run.recovery_fixture(tasks)
+        self.assertEqual(trial['phase_one_editable'], tasks[0]['editable'])
+        self.assertEqual(trial['editable'], ['eval/report.py', 'eval/run.py'])
+        self.assertIn(tasks[1]['prompt'], trial['prompt'])
 
     def test_only_pi_oauth_device_id_is_allowed_in_settings(self):
         with tempfile.TemporaryDirectory() as folder:
