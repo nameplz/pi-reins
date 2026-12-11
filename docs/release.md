@@ -19,6 +19,10 @@ Experimental Pi Package `0.1.0`. The scope of this first release is a measured, 
 - [x] From a clean Pi 1.9.1 profile, install from the actual public remote, update `841aee6` → `07f6bfc`, filter out and restore the prompt, roll back to `v0.1.0`, confirm a pinned update does not advance it, and remove it.
 - [x] Publish the GitHub [experimental prerelease](https://github.com/nameplz/pi-reins/releases/tag/v0.1.0) and attach only the verified five-file archive. npm publication was not requested and remains disabled.
 
-## Follow-up preflight (unreleased)
+## Evaluation closeout (unreleased)
 
-The [diff-reviewer follow-up](diff-reviewer-experiment.md) is an evaluation-only change. `npm pack --dry-run --json` still lists only `LICENSE`, `NOTICE.md`, `README.md`, `package.json`, and `prompts/reins-verify.md`. The published tag and archive are unchanged. `npm test` (33), `npm run test:pi`, `npm run test:runtime`, and `npm run test:catalog` (42 public entries, no real credentials) passed. Both public external benchmark manifests passed the field allowlist and were unchanged in this follow-up. Before any new external release, recheck the exact Git tree as well as the package archive, recheck license/account terms, and obtain owner approval for that release. Do not publish private fixtures, graders, credentials, raw transcripts, or the original brief.
+[Round 5 and the final adoption decision](resume-after-edit-results.md): no new adaptive resource, no live holdout, and no new external release. The existing `v0.1.0` tag and published archive remain unchanged; the checksum above applies to that historical artifact, not the current checkout with revised documentation.
+
+Final local preflight: `npm test` (36), `npm run test:pi`, `npm run test:runtime`, `npm run test:catalog` (42 public entries; no real credentials), `npm pack --dry-run --json`, and `git diff --check`. The checkout's archive still has exactly `LICENSE`, `NOTICE.md`, `README.md`, `package.json`, and `prompts/reins-verify.md`. npm publication remains disabled. Both public external benchmark manifests passed their field allowlist; no hidden tests or gold-file lists are in those manifests.
+
+Before a future external release, obtain owner approval, recheck the exact Git tree and archive, and recheck license and provider/account terms. Keep private fixtures and graders, experiment logs, transcripts, credentials, and the original brief out of both distribution paths. No special credential renewal was attempted.

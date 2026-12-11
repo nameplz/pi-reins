@@ -28,9 +28,12 @@ For a pinned Git installation of the experimental release, use `pi install git:g
 
 - `npm test`: evaluator unit tests (Python 3.10+; macOS/Linux).
 - `npm run test:pi`: real Pi 1.9.1 CLI, Git install/update/rollback, RPC cancellation and session restart, and a loopback-only multi-file grading check; no subscription needed. Set `PI_BIN` to the pinned executable if needed.
+- `npm run test:runtime`: scripted recovery, compaction, and experimental hook checks; no subscription needed.
 - `npm run test:catalog`: optional network check of Pi's public model catalog, using no real credentials or inference.
 - `python3 eval/report.py .reins/dev.jsonl`: offline summary of a completed or interrupted evaluation.
-- `npm pack --dry-run`: verify the npm file list. The npm manifest is private to prevent accidental publication.
+- `npm pack --dry-run --json`: verify the npm file list. The npm manifest is private to prevent accidental publication.
 - [Evaluation protocol](docs/evaluation.md), [GPT pilot results](docs/pilot-results.md), [research](docs/research.md), [Pi compatibility and decisions](docs/design.md), [known limitations](docs/limitations.md), and [release checklist](docs/release.md).
+
+The [evaluation closeout](docs/resume-after-edit-results.md) records the stock baselines and why no adaptive candidate was adopted. Dev gates did not justify live holdout or a new release.
 
 MIT licensed. Pi Reins is independent of Pi, OpenAI, Grok Build, and Anthropic.

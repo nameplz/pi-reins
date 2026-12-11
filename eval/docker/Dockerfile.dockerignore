@@ -9,6 +9,7 @@
 !eval/stateful_trial.py
 !eval/compaction.json
 !eval/stateful.json
+!eval/resume_after_edit.json
 !eval/candidates/
 !eval/candidates/compaction-hint.ts
 !eval/candidates/behavior-probe.ts
