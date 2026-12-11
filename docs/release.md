@@ -15,5 +15,5 @@ Experimental Pi Package `0.1.0`. The scope of this first release is a measured, 
 - [x] With a loopback provider, abort an active Bash command through public Pi RPC and reopen the same session in a new process. The checkpoint survived and the cancelled command tail did not run; this is not a long-running GPT benchmark.
 - [ ] Verify naturally occurring credential renewal with an authorized account. Recheck provider and upstream terms at release.
 - [ ] Before declaring an improvement, find a candidate with a measurable advantage in development, then run authorized holdout trials. Publish only sanitized aggregates. A release of the current experimental package must not claim an improvement.
-- [ ] After approval, push and tag the reviewed revision. The configured GitHub repository is already public and was empty during verification; pushing is disclosure, not a private backup.
+- [x] Push the reviewed source and tag `v0.1.0` in the approved public repository. The remote uses Git SHA-256; the staged tree was checked byte-for-byte against the initial local SHA-1 tree before the matching SHA-256 commit was published.
 - [ ] From a clean environment, test install from the actual approved remote, revision update/rollback, disable and removal. Keep npm publication opt-in and separate.
