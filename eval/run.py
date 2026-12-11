@@ -44,37 +44,48 @@ def clean_env(home):
             'PYTHONDONTWRITEBYTECODE': '1', 'GIT_CONFIG_NOSYSTEM': '1'}
 
 
-def command(argv, cwd, env, seconds, *, stdin=None, merge_stderr=False):
-    """Capture only bounded stdout; kill the process group on timeout/overflow/interrupt."""
+def command_timed(argv, cwd, env, seconds, *, stdin=None, merge_stderr=False):
+    """Capture bounded stdout and monotonic arrival timestamps per newline-delimited JSONL record."""
     start = time.monotonic()
     with subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True,
                           stdin=stdin if stdin is not None else subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL) as proc:
         output = bytearray()
+        timestamps = []
         try:
             with selectors.DefaultSelector() as selection:
                 selection.register(proc.stdout, selectors.EVENT_READ)
                 while True:
                     left = seconds - (time.monotonic() - start)
                     if left <= 0 or not selection.select(left):
-                        return 'timeout', None, b''
+                        return 'timeout', None, b'', []
                     chunk = os.read(proc.stdout.fileno(), 65536)
                     if not chunk:
                         break
+                    now = time.monotonic()
                     output.extend(chunk)
                     if len(output) > MAX_STREAM:
-                        return 'output_limit', None, b''
+                        return 'output_limit', None, b'', []
+                    newlines = chunk.count(b'\n')
+                    if newlines:
+                        timestamps.extend([now] * newlines)
             left = max(0, seconds - (time.monotonic() - start))
             try:
-                return 'exited', proc.wait(timeout=left), bytes(output)
+                return 'exited', proc.wait(timeout=left), bytes(output), timestamps
             except subprocess.TimeoutExpired:
-                return 'timeout', None, b''
+                return 'timeout', None, b'', []
         finally:
             # This is cleanup, not containment: a child could create another process group.
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+
+
+def command(argv, cwd, env, seconds, *, stdin=None, merge_stderr=False):
+    """Capture only bounded stdout; kill the process group on timeout/overflow/interrupt."""
+    outcome, code, output, _ = command_timed(argv, cwd, env, seconds, stdin=stdin, merge_stderr=merge_stderr)
+    return outcome, code, output
 
 
 def events(raw):
@@ -87,7 +98,8 @@ def events(raw):
         yield record
 
 
-def summarize(raw):
+def summarize(raw, *, line_timestamps=None):
+    import codex_adapter
     records = list(events(raw))
     assistant = [(i, e['message']) for i, e in enumerate(records)
                  if e['type'] == 'message_end' and isinstance(e.get('message'), dict)
@@ -96,13 +108,9 @@ def summarize(raw):
     settled = next((e for e in reversed(records) if e['type'] == 'agent_settled'), {})
     last = messages[-1] if messages else {}
     failure = str(last.get('errorMessage') or '').lower()
-    provider_signal = next((kind for kind, hints in (
-        ('quota_or_rate_limit', ('429', 'rate_limit', 'rate limit', 'quota')),
-        ('authorization', ('401', '403', 'unauthorized', 'forbidden', 'permission')),
-        ('model_unavailable', ('404', 'model_not_found', 'model not found')),
-        ('connection', ('econn', 'fetch failed', 'network', 'socket', 'connection')),
-        ('invalid_request', ('400', 'invalid_request')),
-    ) if any(hint in failure for hint in hints)), None)
+    provider_signal = codex_adapter.classify_provider_signal(failure)
+    rate_limited = provider_signal == 'quota_or_rate_limit'
+    retry_after = codex_adapter.parse_retry_after_seconds(failure) if rate_limited else None
     usage = []
     unmetered_retries = 0
     for index, (event_index, message) in enumerate(assistant):
@@ -133,6 +141,17 @@ def summarize(raw):
     )
     reads = [json.dumps(e.get('args'), sort_keys=True) for e in records
              if e['type'] == 'tool_execution_start' and e.get('toolName') == 'read']
+    tool_calls = sum(e['type'] == 'tool_execution_start' for e in records)
+    tool_errors = sum(e['type'] == 'tool_execution_end' and e.get('isError') is True for e in records)
+    edit_errors = sum(
+        e['type'] == 'tool_execution_end' and e.get('isError') is True
+        and e.get('toolName') in ('edit', 'write')
+        for e in records
+    )
+    cache_hit_ratio = None
+    if type(tokens['input']) is int and type(tokens['cacheRead']) is int and (tokens['input'] + tokens['cacheRead']) > 0:
+        cache_hit_ratio = round(tokens['cacheRead'] / (tokens['input'] + tokens['cacheRead']), 4)
+    active_seconds, backoff_seconds = codex_adapter.timing_breakdown(records, line_timestamps, backend='pi')
     return {
         'repeated_identical_read_requests': len(reads) - len(set(reads)),
         'visible_check_pass_markers': marked_checks,
@@ -141,12 +160,19 @@ def summarize(raw):
         'complete': (bool(records) and records[0]['type'] == 'session' and bool(messages)
                      and settled.get('aborted') is False and messages[-1].get('stopReason') == 'stop'),
         'provider_signal': provider_signal,
+        'rate_limited': rate_limited,
+        'retry_after_seconds': retry_after,
         'assistant_messages': len(messages),
-        'tool_calls': sum(e['type'] == 'tool_execution_start' for e in records),
-        'tool_errors': sum(e['type'] == 'tool_execution_end' and e.get('isError') is True for e in records),
+        'tool_calls': tool_calls,
+        'tool_errors': tool_errors,
+        'edit_errors': edit_errors,
+        'tool_error_rate': round(tool_errors / tool_calls, 4) if tool_calls else 0.0,
         'retries': sum(e['type'] == 'auto_retry_start' for e in records),
         'compactions': sum(e['type'] == 'compaction_start' for e in records),
         'assistant_reported_tokens': tokens,
+        'cache_hit_ratio': cache_hit_ratio,
+        'active_seconds': active_seconds,
+        'backoff_seconds': backoff_seconds,
         'unmetered_assistant_retries': unmetered_retries,
     }
 
@@ -257,30 +283,47 @@ def grade(work, task, snapshot, env):
     return 'pass' if code == 0 and marker.encode() in output.splitlines() else 'grade_failed'
 
 
-def run_one(pi, agent, model, thinking, seconds, task, arm, repetition, scratch, env):
+def run_one(pi, agent, model, thinking, seconds, task, arm, repetition, scratch, env, *, codex_bin=None, codex_env=None):
+    import codex_adapter
     with tempfile.TemporaryDirectory(dir=scratch) as folder:
         work = Path(folder)
         snapshot = prepare(work, task)
         prompt = task['prompt'] + ' The provided visible check is `python3 check.py`.'
-        flags = []
-        if arm == 'template':
-            flags = ['--prompt-template', str(TEMPLATE)]
-            prompt = '/reins-verify "' + prompt.replace('"', '\\"') + '"'
-        argv = [pi, '--agent-dir', str(agent), *CLEAN_FLAGS, *flags, '--mode', 'json',
-                '--tools', 'read,bash,edit,write', '--model', model, '--thinking', thinking, '--', prompt]
+        if arm == 'codex':
+            _, _, model_id = model.partition('/')
+            argv = codex_adapter.build_codex_argv(codex_bin, model_id, thinking, prompt, ephemeral=True)
+            run_env = codex_env
+        else:
+            flags = []
+            if arm == 'template':
+                flags = ['--prompt-template', str(TEMPLATE)]
+                prompt = '/reins-verify "' + prompt.replace('"', '\\"') + '"'
+            argv = [pi, '--agent-dir', str(agent), *CLEAN_FLAGS, *flags, '--mode', 'json',
+                    '--tools', 'read,bash,edit,write', '--model', model, '--thinking', thinking, '--', prompt]
+            run_env = env
         start = time.monotonic()
-        outcome, code, stream = command(argv, work, env, seconds)
+        outcome, code, stream, timestamps = command_timed(argv, work, run_env, seconds)
         elapsed = round(time.monotonic() - start, 3)
         metrics = None
         if outcome == 'exited':
             try:
-                metrics = summarize(stream)
+                metrics = (codex_adapter.summarize_codex(stream, line_timestamps=timestamps)
+                           if arm == 'codex' else summarize(stream, line_timestamps=timestamps))
             except (ValueError, AttributeError, TypeError):
                 outcome = 'invalid_jsonl'
             else:
-                outcome = grade(work, task, snapshot, env) if code == 0 and metrics['complete'] else 'pi_failed'
+                if metrics.get('rate_limited'):
+                    outcome = 'rate_limited'
+                elif code == 0 and metrics['complete']:
+                    outcome = grade(work, task, snapshot, env)
+                else:
+                    outcome = 'codex_failed' if arm == 'codex' else 'pi_failed'
+        active_s = metrics.get('active_seconds') if metrics else None
+        backoff_s = metrics.get('backoff_seconds') if metrics else None
         return {'task': task['id'], 'arm': arm, 'repetition': repetition,
-                'status': outcome, 'pi_seconds': elapsed, 'pi_exit_code': code, 'metrics': metrics}
+                'status': outcome, 'pi_seconds': elapsed, 'wall_seconds': elapsed,
+                'active_seconds': active_s, 'backoff_seconds': backoff_s,
+                'pi_exit_code': code, 'metrics': metrics}
 
 
 def recovery_fixture(tasks):
@@ -382,11 +425,19 @@ def default_settings(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pi', default='pi', help='Pi 1.9.1 executable (not a custom wrapper)')
+    parser.add_argument('--codex', default='codex', help='Codex CLI 0.174.0 executable for --candidate codex')
     parser.add_argument('--agent-dir', required=True, type=Path)
+    parser.add_argument('--codex-home', type=Path, help='disposable CODEX_HOME directory for --candidate codex')
     parser.add_argument('--model', required=True, help='exact openai/<id> or openai-codex/<id>')
     parser.add_argument('--thinking', choices=['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], required=True)
     parser.add_argument('--suite', choices=SUITES, default='smoke')
     parser.add_argument('--stock-only', action='store_true', help='observe stock behavior; no candidate runs')
+    parser.add_argument('--no-force-compact', action='store_true',
+                        help='disable forced RPC compaction in stateful/resume-after-edit suites for fair Pi vs Codex comparison')
+    parser.add_argument('--retry-rate-limit', type=int, default=0,
+                        help='max outside-trial retries when a trial hits 429/usage limit (rate_limited)')
+    parser.add_argument('--rate-limit-wait', type=int, default=60,
+                        help='minimum seconds to wait before retrying a rate_limited trial')
     parser.add_argument('--compaction-baseline', type=Path, help='completed stock-only metrics required before comparing the hint')
     parser.add_argument('--project-root', type=Path, default=ROOT, help='Git repository containing the pinned release')
     parser.add_argument('--upstream-root', type=Path, help='directory of exact public archives for the upstream suite')
@@ -394,7 +445,7 @@ def main():
     parser.add_argument('--tbench-root', type=Path, help='directory of Terminal-Bench task folders for the tbench suite')
     parser.add_argument('--manifest', type=Path, help='optional custom manifest JSON for swebench, tbench, or stateful')
     parser.add_argument('--submission-dir', type=Path, help='empty directory for external task snapshots (graded separately)')
-    parser.add_argument('--candidate', choices=['template', 'compaction_hint', 'behavior_probe', 'diff_reviewer', 'contract_check'], default='template',
+    parser.add_argument('--candidate', choices=['template', 'compaction_hint', 'behavior_probe', 'diff_reviewer', 'contract_check', 'codex'], default='template',
                         help='candidate arm when not using --stock-only')
     parser.add_argument('--external-evidence', type=Path, help='matched independent stock failures for a gated external dev comparison')
     parser.add_argument('--split', choices=['dev', 'holdout'], default='dev')
@@ -411,12 +462,19 @@ def main():
     if args.suite == 'upstream' and not args.upstream_root:
         parser.error('--upstream-root is required for the upstream suite')
     external = args.suite in ('swebench', 'tbench')
-    if external and (args.split != 'dev' or (args.stock_only and args.repeats != 1)
+    codex_mode = not args.stock_only and args.candidate == 'codex'
+    if external and not codex_mode and (args.split != 'dev' or (args.stock_only and args.repeats != 1)
                      or (not args.stock_only and (args.suite != 'swebench' or args.candidate not in ('behavior_probe', 'diff_reviewer', 'contract_check')
                                                   or args.repeats != 2 or args.external_evidence is None))):
         parser.error('external runs require stock dev calibration or a gated two-repeat SWE-bench dev pair')
+    if external and codex_mode and args.split != 'dev':
+        parser.error('head-to-head external Codex comparisons run on dev split first')
     if not external and args.candidate in ('behavior_probe', 'diff_reviewer', 'contract_check'):
         parser.error('this candidate is gated to the external dev experiment')
+    if codex_mode and args.codex_home is None:
+        parser.error('--codex-home is required for --candidate codex')
+    if args.retry_rate_limit < 0 or args.rate_limit_wait < 0:
+        parser.error('--retry-rate-limit and --rate-limit-wait must be non-negative')
     if external and (args.submission_dir is None or not args.submission_dir.is_dir()
                      or args.submission_dir.is_symlink() or any(args.submission_dir.iterdir())):
         parser.error('provide an empty --submission-dir for external tasks; grade outside the OAuth runner')
@@ -478,7 +536,7 @@ def main():
     tasks = [t for t in all_tasks if t['split'] == args.split]
     if not tasks or len({t['id'] for t in tasks}) != len(tasks):
         parser.error('fixture split must have tasks with distinct IDs')
-    if external and not args.stock_only:
+    if external and not args.stock_only and not codex_mode:
         try:
             evidence = json.loads(args.external_evidence.read_bytes())
             if args.candidate == 'behavior_probe':
@@ -556,12 +614,32 @@ def main():
         if catalog[:2] != ('exited', 0) or not any(
                 line.split()[:2] == [provider, model_id] for line in catalog[2].decode().splitlines()):
             parser.error('exact requested provider/model not found in the disposable profile model list')
+        codex_bin = None
+        codex_env = None
+        codex_version = None
+        if codex_mode:
+            codex_home = args.codex_home.resolve()
+            if codex_home == (Path.home() / '.codex').resolve() or not codex_home.is_dir() or codex_home.is_symlink():
+                parser.error('log into a dedicated disposable CODEX_HOME profile via Codex first')
+            codex_bin = shutil.which(args.codex)
+            if not codex_bin:
+                parser.error('Codex executable not found')
+            codex_bin = str(Path(codex_bin).absolute())
+            codex_env = {**env, 'CODEX_HOME': str(codex_home)}
+            c_ver = command([codex_bin, '--version'], scratch, codex_env, 15)
+            codex_version = c_ver[2].decode(errors='replace').strip() if c_ver[:2] == ('exited', 0) else None
+            if not codex_version or not codex_version.startswith('codex-cli '):
+                parser.error('failed to verify Codex CLI version')
+            c_auth = command([codex_bin, 'login', 'status'], scratch, codex_env, 15, merge_stderr=True)
+            if c_auth[:2] != ('exited', 0) or 'logged in' not in c_auth[2].decode(errors='replace').lower():
+                parser.error('Codex CLI is not logged in inside --codex-home')
         with args.output.open('x', encoding='utf-8') as report:
             def emit(row):
                 print(json.dumps(row), file=report, flush=True)
-            emit({'type': 'experiment', 'pi': VERSION, 'model': args.model, 'thinking': args.thinking,
+            emit({'type': 'experiment', 'pi': VERSION, 'codex': codex_version, 'model': args.model, 'thinking': args.thinking,
                   'suite': args.suite, 'split': args.split, 'repeats': args.repeats,
                   'seconds_per_run': args.seconds, 'metrics_schema': 2,
+                  'force_compact': (not args.no_force_compact) if args.suite in STATEFUL_SUITES else None,
                   'task_ids': [t['id'] for t in tasks], 'planned_runs': len(scheduled),
                   'arms': ['stock'] if args.stock_only else ['stock', candidate],
                   'candidate_sha256': (hashlib.sha256((ROOT / 'eval/candidates/compaction-hint.ts').read_bytes()).hexdigest()
@@ -576,7 +654,7 @@ def main():
                                             if external and not args.stock_only and candidate == 'contract_check' else None),
                   'source_commit': PROJECT_COMMIT if args.suite in PINNED_PROJECT_SUITES else None,
                   'processes_per_run': (
-                      max(len(t['turns']) + len(stateful_trial.compact_turns(t)) for t in tasks)
+                      max(len(t['turns']) + (0 if args.no_force_compact else len(stateful_trial.compact_turns(t))) for t in tasks)
                       if args.suite in STATEFUL_SUITES
                       else {'recovery': 2, 'compaction': 3}.get(args.suite, 1)
                   ),
@@ -586,24 +664,43 @@ def main():
                   'runner_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                   'fixtures_sha256': hashlib.sha256(fixture_bytes).hexdigest(),
                   'template_sha256': hashlib.sha256(TEMPLATE.read_bytes()).hexdigest()})
-            for task, arm, repetition in scheduled:
+
+            def execute_trial(task, arm, repetition):
                 if args.suite == 'recovery':
-                    row = run_recovery(pi, agent, args.model, args.thinking, args.seconds, task, repetition, scratch, env)
-                elif args.suite == 'compaction':
-                    row = run_trial(pi, agent, args.model, args.thinking, args.seconds, task, arm,
-                                    repetition, scratch, env, sys.modules[__name__])
-                elif external:
-                    row = external_trial.run_submission(pi, agent, args.model, args.thinking, args.seconds,
-                                                        task, arm, repetition, scratch, env, archive_root,
-                                                        args.submission_dir, args.suite, sys.modules[__name__],
-                                                        session_candidate=(candidate if not args.stock_only and candidate in
-                                                                           ('diff_reviewer', 'contract_check') else None))
-                elif args.suite in STATEFUL_SUITES:
-                    row = stateful_trial.run_stateful_trial(
+                    return run_recovery(pi, agent, args.model, args.thinking, args.seconds, task, repetition, scratch, env)
+                if args.suite == 'compaction':
+                    return run_trial(pi, agent, args.model, args.thinking, args.seconds, task, arm,
+                                     repetition, scratch, env, sys.modules[__name__])
+                if external:
+                    return external_trial.run_submission(
+                        pi, agent, args.model, args.thinking, args.seconds,
+                        task, arm, repetition, scratch, env, archive_root,
+                        args.submission_dir, args.suite, sys.modules[__name__],
+                        session_candidate=(candidate if not args.stock_only and candidate in
+                                           ('diff_reviewer', 'contract_check') else None),
+                        codex_bin=codex_bin, codex_env=codex_env)
+                if args.suite in STATEFUL_SUITES:
+                    return stateful_trial.run_stateful_trial(
                         pi, agent, args.model, args.thinking, args.seconds, task, arm,
-                        repetition, scratch, env, sys.modules[__name__], track=args.suite)
-                else:
-                    row = run_one(pi, agent, args.model, args.thinking, args.seconds, task, arm, repetition, scratch, env)
+                        repetition, scratch, env, sys.modules[__name__], track=args.suite,
+                        force_compact=not args.no_force_compact, codex_bin=codex_bin, codex_env=codex_env)
+                return run_one(pi, agent, args.model, args.thinking, args.seconds, task, arm, repetition,
+                               scratch, env, codex_bin=codex_bin, codex_env=codex_env)
+
+            for task, arm, repetition in scheduled:
+                attempts = 0
+                while True:
+                    row = execute_trial(task, arm, repetition)
+                    if row['status'] == 'rate_limited' and attempts < args.retry_rate_limit:
+                        attempts += 1
+                        wait_s = max(args.rate_limit_wait,
+                                     (row.get('metrics') or {}).get('retry_after_seconds') or 0)
+                        print(f'{task["id"]} rep={repetition} {arm}: rate_limited (retry {attempts}/{args.retry_rate_limit} after {wait_s}s)', flush=True)
+                        time.sleep(wait_s)
+                        continue
+                    if attempts:
+                        row['rate_limit_retries'] = attempts
+                    break
                 emit(row)
                 print(f'{task["id"]} rep={repetition} {arm}: {row["status"]}', flush=True)
                 if row['status'] not in ('pass', 'grade_failed', 'scope_violation', 'submitted'):

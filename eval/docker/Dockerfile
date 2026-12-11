@@ -14,18 +14,19 @@ COPY eval/docker/dev-requirements.txt /opt/reins-dev-requirements.txt
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates git python3 python3-venv \
  && rm -rf /var/lib/apt/lists/* \
- && npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.9.1 \
+ && npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.9.1 @openai/codex@0.174.0 \
  && npm cache clean --force \
  && python3 -m venv /opt/reins-venv \
  && /opt/reins-venv/bin/pip install --no-cache-dir --only-binary=:all: -r /opt/reins-dev-requirements.txt \
- && pi --version
+ && pi --version \
+ && codex --version
 WORKDIR /opt/reins
-COPY eval/run.py eval/report.py eval/compaction_trial.py eval/external_trial.py eval/swebench_adapter.py eval/tbench_adapter.py eval/stateful_trial.py eval/compaction.json eval/tasks.json eval/maintenance.json eval/project.json eval/project-long.json eval/upstream.json eval/stateful.json eval/resume_after_edit.json ./eval/
+COPY eval/run.py eval/report.py eval/codex_adapter.py eval/compaction_trial.py eval/external_trial.py eval/swebench_adapter.py eval/tbench_adapter.py eval/stateful_trial.py eval/compaction.json eval/tasks.json eval/maintenance.json eval/project.json eval/project-long.json eval/upstream.json eval/stateful.json eval/resume_after_edit.json ./eval/
 COPY eval/candidates/compaction-hint.ts eval/candidates/behavior-probe.ts eval/candidates/diff-reviewer.ts eval/candidates/contract-check.ts ./eval/candidates/
 COPY prompts/reins-verify.md ./prompts/
-ENV HOME=/tmp/reins-home PI_CODING_AGENT_DIR=/tmp/reins-home/agent PATH=/opt/reins-venv/bin:$PATH
+ENV HOME=/tmp/reins-home PI_CODING_AGENT_DIR=/tmp/reins-home/agent CODEX_HOME=/tmp/reins-home/codex PATH=/opt/reins-venv/bin:$PATH
 USER node
-CMD ["sh", "-ec", "umask 077; mkdir -p \"$PI_CODING_AGENT_DIR\"; exec sleep infinity"]
+CMD ["sh", "-ec", "umask 077; mkdir -p \"$PI_CODING_AGENT_DIR\" \"$CODEX_HOME\"; exec sleep infinity"]
 
 FROM runner AS project-runner
 USER root

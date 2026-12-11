@@ -171,7 +171,9 @@ def pack(work, archive, *, allow_git=False):
 
 
 def run_submission(pi, agent, model, thinking, seconds, task, arm, repetition, scratch, env,
-                   archive_root, submission_dir, suite, runtime, *, session_candidate=None):
+                   archive_root, submission_dir, suite, runtime, *, session_candidate=None,
+                   codex_bin=None, codex_env=None):
+    import codex_adapter
     start = time.monotonic()
     row = {'task': task['id'], 'track': suite, 'arm': arm, 'repetition': repetition,
            'status': 'fixture_invalid', 'failure_category': 'fixture_invalid', 'pi_exit_code': None, 'metrics': None}
@@ -187,30 +189,40 @@ def run_submission(pi, agent, model, thinking, seconds, task, arm, repetition, s
                 return row
             allow_git = suite == 'tbench'
             unpack(archive, work, allow_git=allow_git)
-            row['status'] = row['failure_category'] = 'pi_failed'
-            flags = list(runtime.CLEAN_FLAGS)
-            if session_candidate:
-                flags.remove('--no-session')
-                flags.extend(['--session', str(session)])
-            if arm == 'behavior_probe':
-                flags.extend(['--extension', str(BEHAVIOR_PROBE)])
-            elif arm == 'diff_reviewer':
-                flags.extend(['--extension', str(DIFF_REVIEWER)])
-            elif arm == 'contract_check':
-                flags.extend(['--extension', str(CONTRACT_CHECK)])
-            argv = [pi, '--agent-dir', str(agent), *flags, '--no-approve', '--mode', 'json',
-                    '--tools', 'read,bash,edit,write', '--model', model, '--thinking', thinking, '--', task['prompt']]
-            status, code, stream = runtime.command(argv, work, env, seconds)
+            row['status'] = row['failure_category'] = 'codex_failed' if arm == 'codex' else 'pi_failed'
+            if arm == 'codex':
+                _, _, model_id = model.partition('/')
+                argv = codex_adapter.build_codex_argv(codex_bin, model_id, thinking, task['prompt'], ephemeral=True)
+                run_env = codex_env
+            else:
+                flags = list(runtime.CLEAN_FLAGS)
+                if session_candidate:
+                    flags.remove('--no-session')
+                    flags.extend(['--session', str(session)])
+                if arm == 'behavior_probe':
+                    flags.extend(['--extension', str(BEHAVIOR_PROBE)])
+                elif arm == 'diff_reviewer':
+                    flags.extend(['--extension', str(DIFF_REVIEWER)])
+                elif arm == 'contract_check':
+                    flags.extend(['--extension', str(CONTRACT_CHECK)])
+                argv = [pi, '--agent-dir', str(agent), *flags, '--no-approve', '--mode', 'json',
+                        '--tools', 'read,bash,edit,write', '--model', model, '--thinking', thinking, '--', task['prompt']]
+                run_env = env
+            status, code, stream, timestamps = runtime.command_timed(argv, work, run_env, seconds)
             row['pi_exit_code'] = code
             if status != 'exited':
                 row['status'] = row['failure_category'] = status
                 return row
-            row['metrics'] = runtime.summarize(stream)
+            row['metrics'] = (codex_adapter.summarize_codex(stream, line_timestamps=timestamps)
+                              if arm == 'codex' else runtime.summarize(stream, line_timestamps=timestamps))
+            if row['metrics'].get('rate_limited'):
+                row['status'] = row['failure_category'] = 'rate_limited'
+                return row
             if code or not row['metrics']['complete']:
                 return row
-            if session_candidate == 'diff_reviewer':
+            if arm != 'codex' and session_candidate == 'diff_reviewer':
                 merge_review_usage(row['metrics'], session.read_bytes(), runtime.TOKEN_FIELDS)
-            elif session_candidate == 'contract_check':
+            elif arm != 'codex' and session_candidate == 'contract_check':
                 entries = [json.loads(line) for line in session.read_bytes().split(b'\n') if line]
                 row['metrics']['contract_check_attempts'] = intervention_attempts(entries, CONTRACT_KIND)
             row['status'] = row['failure_category'] = 'submission_invalid'
@@ -221,4 +233,9 @@ def run_submission(pi, agent, model, thinking, seconds, task, arm, repetition, s
     except (OSError, ValueError, TypeError, tarfile.TarError):
         return row
     finally:
-        row['pi_seconds'] = round(time.monotonic() - start, 3)
+        elapsed = round(time.monotonic() - start, 3)
+        row['pi_seconds'] = elapsed
+        row['wall_seconds'] = elapsed
+        metrics = row.get('metrics') or {}
+        row['active_seconds'] = metrics.get('active_seconds')
+        row['backoff_seconds'] = metrics.get('backoff_seconds')

@@ -53,10 +53,12 @@ def main():
                 continue
             task = by_id[row['task']]
             ident = task['id']
-            supported = [('stock',), ('stock', 'behavior_probe'), ('stock', 'diff_reviewer'), ('stock', 'contract_check')]
+            supported = [('stock',), ('stock', 'behavior_probe'), ('stock', 'diff_reviewer'),
+                         ('stock', 'contract_check'), ('stock', 'codex')]
             arms = tuple(header.get('arms', ('stock',)))
+            max_rep = 5 if arms == ('stock', 'codex') else (2 if len(arms) == 2 else 1)
             if (arms not in supported or row['arm'] not in arms or type(row['repetition']) is not int
-                    or not 1 <= row['repetition'] <= (2 if len(arms) == 2 else 1)):
+                    or not 1 <= row['repetition'] <= max_rep):
                 raise ValueError('unsupported submitted arm or repetition')
             submission = f'{ident}-{row["repetition"]}-{row["arm"]}.tar'
             if row['submission'] != submission:

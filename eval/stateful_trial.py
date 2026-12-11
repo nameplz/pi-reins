@@ -105,11 +105,14 @@ def grade_stateful(work, task, snapshot, env, runtime):
     return 'grade_failed', 'partial_fix'
 
 
-def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetition, scratch, env, runtime, *, track='stateful'):
+def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetition, scratch, env, runtime, *,
+                       track='stateful', force_compact=True, codex_bin=None, codex_env=None):
+    import codex_adapter
     start = time.monotonic()
     row = {
         'task': task['id'], 'track': track, 'arm': arm, 'repetition': repetition,
-        'status': 'pi_failed', 'failure_category': 'pi_failed',
+        'status': 'codex_failed' if arm == 'codex' else 'pi_failed',
+        'failure_category': 'codex_failed' if arm == 'codex' else 'pi_failed',
         'pi_exit_code': None, 'metrics': None,
     }
     try:
@@ -125,45 +128,67 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
                 argv.extend(['--extension', str(CANDIDATE)])
             elif arm == 'template':
                 argv.extend(['--prompt-template', str(runtime.TEMPLATE)])
+            _, _, model_id = model.partition('/')
             streams = []
+            turn_timestamps = []
             compaction_usages = []
-            compact_points = set(compact_turns(task))
+            compact_points = set(compact_turns(task)) if (force_compact and arm != 'codex') else set()
             turn_editable = task.get('turn_editable')
             phase_one_turn = task.get('phase_one_turn')
             phase_one_changed = None
             phase_one_passed = None
             initial_session_id = None
+            codex_thread_id = None
 
             for idx, turn_prompt in enumerate(task['turns']):
                 prompt_text = turn_prompt
-                if arm == 'template' and idx == len(task['turns']) - 1:
-                    prompt_text = '/reins-verify "' + prompt_text.replace('\\', '\\\\').replace('"', '\\"') + '"'
-                status, code, stream = runtime.command([*argv, '--mode', 'json', '--', prompt_text], work, env, seconds)
+                if arm == 'codex':
+                    turn_argv = codex_adapter.build_codex_argv(
+                        codex_bin, model_id, thinking, prompt_text,
+                        ephemeral=False, thread_id=codex_thread_id,
+                    )
+                    run_env = codex_env
+                else:
+                    if arm == 'template' and idx == len(task['turns']) - 1:
+                        prompt_text = '/reins-verify "' + prompt_text.replace('\\', '\\\\').replace('"', '\\"') + '"'
+                    turn_argv = [*argv, '--mode', 'json', '--', prompt_text]
+                    run_env = env
+                status, code, stream, ts = runtime.command_timed(turn_argv, work, run_env, seconds)
                 row['status'], row['pi_exit_code'] = status, code
                 if status != 'exited':
                     row['failure_category'] = status
                     return row
-                turn_metrics = runtime.summarize(stream)
+                turn_metrics = (codex_adapter.summarize_codex(stream, line_timestamps=ts)
+                                if arm == 'codex' else runtime.summarize(stream, line_timestamps=ts))
                 row['metrics'] = turn_metrics
+                if turn_metrics.get('rate_limited'):
+                    row['status'] = row['failure_category'] = 'rate_limited'
+                    return row
                 if code or not turn_metrics['complete']:
-                    row['status'] = 'pi_failed'
-                    row['failure_category'] = 'pi_failed'
+                    row['status'] = row['failure_category'] = 'codex_failed' if arm == 'codex' else 'pi_failed'
                     return row
-                session_id = next(runtime.events(stream))['id']
-                if initial_session_id is None:
-                    initial_session_id = session_id
-                elif session_id != initial_session_id:
-                    row['status'] = 'session_mismatch'
-                    row['failure_category'] = 'session_mismatch'
-                    return row
+                if arm == 'codex':
+                    tid = turn_metrics.get('thread_id')
+                    if codex_thread_id is None:
+                        codex_thread_id = tid
+                    elif tid != codex_thread_id:
+                        row['status'] = row['failure_category'] = 'session_mismatch'
+                        return row
+                else:
+                    session_id = next(runtime.events(stream))['id']
+                    if initial_session_id is None:
+                        initial_session_id = session_id
+                    elif session_id != initial_session_id:
+                        row['status'] = row['failure_category'] = 'session_mismatch'
+                        return row
                 streams.append(stream)
+                turn_timestamps.extend(ts)
                 allowed_now = set(turn_editable[idx]) if turn_editable is not None else (
                     set() if idx < len(task['turns']) - 1 else snapshot[1]
                 )
                 if idx < len(task['turns']) - 1:
                     if not runtime.within_scope(work, snapshot[0], allowed_now):
-                        row['status'] = 'scope_violation'
-                        row['failure_category'] = 'scope_violation'
+                        row['status'] = row['failure_category'] = 'scope_violation'
                         return row
                 if phase_one_turn is not None and idx == phase_one_turn:
                     phase_one_changed = any(
@@ -189,7 +214,9 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
                         return row
                     compaction_usages.append(data.get('usage') or {})
 
-            row['metrics'] = runtime.summarize(b''.join(streams))
+            combined_raw = b''.join(streams)
+            row['metrics'] = (codex_adapter.summarize_codex(combined_raw, line_timestamps=turn_timestamps)
+                              if arm == 'codex' else runtime.summarize(combined_raw, line_timestamps=turn_timestamps))
             tokens = row['metrics']['assistant_reported_tokens']
             if compaction_usages:
                 def add_usage(key):
@@ -202,6 +229,7 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
                 row['metrics']['assistant_reported_tokens'] = {k: add_usage(k) for k in runtime.TOKEN_FIELDS}
                 row['metrics']['compactions'] += len(compaction_usages)
             row['metrics']['turns_completed'] = len(streams)
+            row['metrics']['forced_compactions'] = len(compaction_usages)
             if phase_one_turn is not None:
                 row['metrics']['phase_one_changed'] = phase_one_changed
                 row['metrics']['phase_one_passed'] = phase_one_passed
@@ -214,4 +242,9 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
         row['failure_category'] = 'invalid_jsonl'
         return row
     finally:
-        row['pi_seconds'] = round(time.monotonic() - start, 3)
+        elapsed = round(time.monotonic() - start, 3)
+        row['pi_seconds'] = elapsed
+        row['wall_seconds'] = elapsed
+        metrics = row.get('metrics') or {}
+        row['active_seconds'] = metrics.get('active_seconds')
+        row['backoff_seconds'] = metrics.get('backoff_seconds')
