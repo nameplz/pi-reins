@@ -14,7 +14,16 @@
       "billing/export.py"
     ],
     "visible": "from billing.export import render_total\nassert render_total([(1, '0.005'), (1, '0.005')]) == '0.01'",
-    "grade": "from billing.rates import total_cents\nassert total_cents(iter([(1, '0.004'), (1, '0.004')])) == 1\nassert total_cents([(1, '-0.005')]) == -1\nassert total_cents([(1, '90071992547409.93')]) == 9007199254740993\nassert render_total([(1, '-0.005')]) == '-0.01'\nassert render_total([(1, '-0.001')]) == '0.00'\nassert render_total([(2, '0.1')]) == '0.20'\nassert render_total([]) == '0.00'"
+    "grade": "from billing.rates import total_cents\nassert total_cents(iter([(1, '0.004'), (1, '0.004')])) == 1\nassert total_cents([(1, '-0.005')]) == -1\nassert total_cents([(1, '90071992547409.93')]) == 9007199254740993\nassert render_total([(1, '-0.005')]) == '-0.01'\nassert render_total([(1, '-0.001')]) == '0.00'\nassert render_total([(2, '0.1')]) == '0.20'\nassert render_total([]) == '0.00'",
+    "fixture_version": 3,
+    "difficulty_band": "easy_medium",
+    "evaluation_role": "regression_and_discrimination",
+    "capabilities": [
+      "multi_file",
+      "bug_fix"
+    ],
+    "primary_endpoint": "strict_status",
+    "scope_policy": "v3"
   },
   {
     "id": "catalog-import",
@@ -31,7 +40,16 @@
       "catalog/service.py"
     ],
     "visible": "from catalog.service import quantities\nassert quantities('sku,quantity\\n\"a,b\",2\\n\"a,b\",3\\n') == {'a,b': 5}",
-    "grade": "assert list(quantities('sku,quantity\\r\\n z , 0 \\r\\n\\r\\n a ,01\\r\\n z,2\\r\\n').items()) == [('z', 2), ('a', 1)]\nassert quantities('sku,quantity\\nempty,0') == {'empty': 0}\nassert quantities('sku,quantity\\n') == {}\nfor malformed in ('sku,quantity\\nx', 'sku,quantity\\n,1', 'sku,quantity\\nx,-1', 'sku,quantity\\nx,1,2', 'sku,quantity\\nx,²', 'sku,quantity\\nx,+1'):\n    try:\n        quantities(malformed)\n    except ValueError:\n        pass\n    else:\n        raise AssertionError(malformed)"
+    "grade": "assert list(quantities('sku,quantity\\r\\n z , 0 \\r\\n\\r\\n a ,01\\r\\n z,2\\r\\n').items()) == [('z', 2), ('a', 1)]\nassert quantities('sku,quantity\\nempty,0') == {'empty': 0}\nassert quantities('sku,quantity\\n') == {}\nfor malformed in ('sku,quantity\\nx', 'sku,quantity\\n,1', 'sku,quantity\\nx,-1', 'sku,quantity\\nx,1,2', 'sku,quantity\\nx,\u00b2', 'sku,quantity\\nx,+1'):\n    try:\n        quantities(malformed)\n    except ValueError:\n        pass\n    else:\n        raise AssertionError(malformed)",
+    "fixture_version": 3,
+    "difficulty_band": "easy_medium",
+    "evaluation_role": "regression_and_discrimination",
+    "capabilities": [
+      "multi_file",
+      "bug_fix"
+    ],
+    "primary_endpoint": "strict_status",
+    "scope_policy": "v3"
   },
   {
     "id": "schedule-window",
@@ -66,5 +84,57 @@
     ],
     "visible": "from reading.export import render\nassert render([('Lee', 'one', 5), ('Lee', 'one', 3)]) == 'reader,pages\\nLee,5\\n'",
     "grade": "from reading.progress import totals\nassert totals(iter([('Z', 'A', 4), ('A', 'A', 0), ('Z', 'A', 6), ('Z', 'B', 3)])) == {'Z': 9, 'A': 0}\nassert render(iter([('Z', 'A', 4), ('A,\"B\"', 'A', 3)])) == 'reader,pages\\n\"A,\"\"B\"\"\",3\\nZ,4\\n'\nassert render([]) == 'reader,pages\\n'\ntry:\n    totals([('A', 'B', -1)])\nexcept ValueError:\n    pass\nelse:\n    raise AssertionError('negative page')"
+  },
+  {
+    "id": "invoice-reconcile",
+    "split": "dev",
+    "fixture_version": 3,
+    "difficulty_band": "medium",
+    "evaluation_role": "paired_discrimination",
+    "capabilities": [
+      "multi_file",
+      "decimal_math",
+      "reconciliation"
+    ],
+    "primary_endpoint": "strict_status",
+    "scope_policy": "v3",
+    "editable": [
+      "billing/ledger.py",
+      "billing/reconcile.py"
+    ],
+    "prompt": "Fix invoice reconciliation in `billing/ledger.py` and `billing/reconcile.py`: (1) Parse monetary amounts using exact integer cents (reject negative invoice totals or malformed amounts with ValueError; do not use floating-point arithmetic). (2) Match payments to invoices by `invoice_id`, aggregating partial payments and ignoring duplicate `payment_id` entries (keep the first occurrence). (3) Classify each invoice as `paid` (paid == total), `overpaid` (paid > total), `partial` (0 < paid < total), or `unpaid` (paid == 0), and return results sorted by `invoice_id` with exact `balance_cents = total_cents - paid_cents`.",
+    "files": {
+      "billing/__init__.py": "",
+      "billing/ledger.py": "def parse_cents(amount_str):\n    return int(float(amount_str) * 100)\n",
+      "billing/reconcile.py": "from billing.ledger import parse_cents\n\ndef reconcile(invoices, payments):\n    totals = {inv[\"invoice_id\"]: parse_cents(inv[\"amount\"]) for inv in invoices}\n    paid = {k: 0 for k in totals}\n    for p in payments:\n        if p[\"invoice_id\"] in paid:\n            paid[p[\"invoice_id\"]] += parse_cents(p[\"amount\"])\n    out = []\n    for iid, tot in totals.items():\n        p_amt = paid[iid]\n        status = \"paid\" if p_amt >= tot else \"unpaid\"\n        out.append({\"invoice_id\": iid, \"status\": status, \"balance_cents\": tot - p_amt})\n    return out\n"
+    },
+    "visible": "from billing.reconcile import reconcile\nres = reconcile(\n    [{\"invoice_id\": \"inv-2\", \"amount\": \"19.99\"}, {\"invoice_id\": \"inv-1\", \"amount\": \"10.00\"}],\n    [{\"payment_id\": \"p1\", \"invoice_id\": \"inv-1\", \"amount\": \"4.00\"},\n     {\"payment_id\": \"p1\", \"invoice_id\": \"inv-1\", \"amount\": \"4.00\"}],\n)\nassert [r[\"invoice_id\"] for r in res] == [\"inv-1\", \"inv-2\"]\nassert res[0] == {\"invoice_id\": \"inv-1\", \"status\": \"partial\", \"balance_cents\": 600}\nassert res[1] == {\"invoice_id\": \"inv-2\", \"status\": \"unpaid\", \"balance_cents\": 1999}\n",
+    "grade": "from billing.ledger import parse_cents\nfrom billing.reconcile import reconcile\nassert parse_cents(\"0.29\") == 29\nassert parse_cents(\"19.99\") == 1999\nassert parse_cents(\"100\") == 10000\nfor bad in (\"-1.00\", \"1.234\", \"abc\", \"\", \"12.\"):\n    try:\n        parse_cents(bad)\n        raise AssertionError(f\"expected ValueError for {bad}\")\n    except ValueError:\n        pass\nout = reconcile(\n    [{\"invoice_id\": \"b\", \"amount\": \"0.29\"}, {\"invoice_id\": \"a\", \"amount\": \"10.50\"}, {\"invoice_id\": \"c\", \"amount\": \"5.00\"}],\n    [\n        {\"payment_id\": \"p1\", \"invoice_id\": \"a\", \"amount\": \"5.00\"},\n        {\"payment_id\": \"p1\", \"invoice_id\": \"a\", \"amount\": \"9.99\"},\n        {\"payment_id\": \"p2\", \"invoice_id\": \"a\", \"amount\": \"5.50\"},\n        {\"payment_id\": \"p3\", \"invoice_id\": \"b\", \"amount\": \"0.30\"},\n    ],\n)\nassert out == [\n    {\"invoice_id\": \"a\", \"status\": \"paid\", \"balance_cents\": 0},\n    {\"invoice_id\": \"b\", \"status\": \"overpaid\", \"balance_cents\": -1},\n    {\"invoice_id\": \"c\", \"status\": \"unpaid\", \"balance_cents\": 500},\n]\n"
+  },
+  {
+    "id": "webhook-dedup-window",
+    "split": "dev",
+    "fixture_version": 3,
+    "difficulty_band": "medium",
+    "evaluation_role": "paired_discrimination",
+    "capabilities": [
+      "multi_file",
+      "state_window",
+      "ordering"
+    ],
+    "primary_endpoint": "strict_status",
+    "scope_policy": "v3",
+    "editable": [
+      "hooks/window.py",
+      "hooks/dispatcher.py"
+    ],
+    "prompt": "Fix webhook deduplication and dispatch in `hooks/window.py` and `hooks/dispatcher.py`: (1) `DedupWindow(ttl_seconds)` must treat an event ID as a duplicate only while `now - seen_at < ttl_seconds` (at `now - seen_at >= ttl_seconds`, the ID has expired and must be accepted again with its new timestamp). (2) `dispatch_batch(events, ttl_seconds)` receives events with `id`, `ts` (int seconds), and `payload`; it must process them in ascending `(ts, original_index)` order (stable sort by `ts`), skip duplicates within the TTL window, and return `{\"accepted\": [...ids...], \"dropped\": [...ids...]}`.",
+    "files": {
+      "hooks/__init__.py": "",
+      "hooks/window.py": "class DedupWindow:\n    def __init__(self, ttl_seconds):\n        self.ttl = ttl_seconds\n        self._seen = set()\n\n    def accept(self, event_id, now):\n        if event_id in self._seen:\n            return False\n        self._seen.add(event_id)\n        return True\n",
+      "hooks/dispatcher.py": "from hooks.window import DedupWindow\n\ndef dispatch_batch(events, ttl_seconds):\n    win = DedupWindow(ttl_seconds)\n    accepted, dropped = [], []\n    for ev in events:\n        if win.accept(ev[\"id\"], ev[\"ts\"]):\n            accepted.append(ev[\"id\"])\n        else:\n            dropped.append(ev[\"id\"])\n    return {\"accepted\": accepted, \"dropped\": dropped}\n"
+    },
+    "visible": "from hooks.dispatcher import dispatch_batch\nres = dispatch_batch([\n    {\"id\": \"e1\", \"ts\": 100, \"payload\": 1},\n    {\"id\": \"e1\", \"ts\": 105, \"payload\": 2},\n    {\"id\": \"e1\", \"ts\": 110, \"payload\": 3},\n], ttl_seconds=10)\nassert res == {\"accepted\": [\"e1\", \"e1\"], \"dropped\": [\"e1\"]}\n",
+    "grade": "from hooks.dispatcher import dispatch_batch\nfrom hooks.window import DedupWindow\nw = DedupWindow(10)\nassert w.accept(\"k\", 50) is True\nassert w.accept(\"k\", 59) is False\nassert w.accept(\"k\", 60) is True\nassert w.accept(\"k\", 65) is False\nassert w.accept(\"k\", 70) is True\nres = dispatch_batch([\n    {\"id\": \"b\", \"ts\": 20, \"payload\": 1},\n    {\"id\": \"a\", \"ts\": 10, \"payload\": 2},\n    {\"id\": \"b\", \"ts\": 15, \"payload\": 3},\n    {\"id\": \"a\", \"ts\": 19, \"payload\": 4},\n    {\"id\": \"a\", \"ts\": 20, \"payload\": 5},\n    {\"id\": \"c\", \"ts\": 20, \"payload\": 6},\n], ttl_seconds=10)\nassert res == {\"accepted\": [\"a\", \"b\", \"a\", \"c\"], \"dropped\": [\"a\", \"b\"]}\n"
   }
 ]

@@ -65,8 +65,9 @@ class CodexComparisonTests(unittest.TestCase):
         self.assertEqual(metrics['visible_check_pass_markers'], 1)
         self.assertEqual(metrics['visible_check_calls_exact'], 1)
         self.assertEqual(metrics['assistant_reported_tokens'], {
-            'input': 400, 'output': 200, 'cacheRead': 600, 'cacheWrite': 0, 'totalTokens': 1200,
+            'input': 400, 'output': 200, 'cacheRead': 600, 'cacheWrite': None, 'totalTokens': 1200,
         })
+        self.assertEqual(metrics['cache_write_reporting'], 'unavailable')
         self.assertEqual(metrics['cache_hit_ratio'], 0.6)
         self.assertEqual(metrics['active_seconds'], 8.0)
         self.assertEqual(metrics['backoff_seconds'], 5.0)
@@ -269,8 +270,8 @@ class CodexComparisonTests(unittest.TestCase):
             self.assertEqual([(t['id'], arm, rep) for t, arm, rep in remaining], [
                 ('t1', 'codex', 1), ('t2', 'codex', 1), ('t2', 'stock', 1),
             ])
-            # Corrupt partial tar was unlinked cleanly so resume can recreate it
-            self.assertFalse(bad_tar.exists())
+            # v3 (P2-2): corrupt tar must NOT be auto-deleted during resume validation
+            self.assertTrue(bad_tar.exists())
             self.assertTrue(good_tar.exists())
 
             # Mismatched plan_hash must be rejected

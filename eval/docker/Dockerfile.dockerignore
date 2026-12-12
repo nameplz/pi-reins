@@ -2,11 +2,18 @@
 !eval/
 !eval/run.py
 !eval/report.py
+!eval/plan.py
+!eval/workspace.py
+!eval/telemetry.py
+!eval/merge_runs.py
+!eval/export_submission.py
+!eval/codex_adapter.py
 !eval/compaction_trial.py
 !eval/external_trial.py
 !eval/swebench_adapter.py
 !eval/tbench_adapter.py
 !eval/stateful_trial.py
+!eval/pricing.json
 !eval/compaction.json
 !eval/stateful.json
 !eval/resume_after_edit.json
@@ -17,6 +24,7 @@
 !eval/candidates/contract-check.ts
 !eval/tasks.json
 !eval/maintenance.json
+!eval/medium_dev.json
 !eval/project.json
 !eval/project-long.json
 !eval/upstream.json

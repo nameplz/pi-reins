@@ -1,10 +1,20 @@
-"""Codex CLI 0.174.0 adapter, JSONL telemetry parser, and active/backoff timing helpers."""
+"""Codex CLI 0.174.0 adapter, JSONL telemetry parser, and active/backoff timing helpers (v3)."""
+from __future__ import annotations
+
 import json
+from pathlib import Path
 import re
+import sys
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import telemetry
 
 CODEX_VERSION = '0.174.0'
-TOKEN_FIELDS = ('input', 'output', 'cacheRead', 'cacheWrite', 'totalTokens')
-VISIBLE_PASS = 'reins:visible-check-passed'
+CODEX_VERSION_FULL = 'codex-cli 0.174.0'
+ALLOWED_CODEX_EFFORTS = ('low', 'medium', 'high')
+TOKEN_FIELDS = telemetry.TOKEN_FIELDS
+VISIBLE_PASS = telemetry.VISIBLE_PASS
 CODEX_CLEAN_FLAGS = (
     '--ignore-user-config',
     '--ignore-rules',
@@ -23,13 +33,22 @@ RATE_LIMIT_HINTS = (
     'too many requests',
     'quota',
 )
-READ_CMD_RE = re.compile(r'^\s*(?:cat|head|tail|sed\s+-n|nl)\s+(.+?)\s*$')
+READ_CMD_RE = telemetry.READ_CMD_RE
 RETRY_AFTER_RE = re.compile(r'(?:try again in|retry after|wait)\s+(\d+)\s*(s|sec|seconds|m|min|minutes)?', re.I)
+
+
+def validate_codex_effort(thinking: str) -> str:
+    """Validate head-to-head effort level strictly without silent remapping."""
+    if thinking not in ALLOWED_CODEX_EFFORTS:
+        raise ValueError(
+            f'unsupported Codex effort {thinking!r}; head-to-head runs require one of {ALLOWED_CODEX_EFFORTS}'
+        )
+    return thinking
 
 
 def build_codex_argv(codex_bin, model_id, thinking, prompt, *, ephemeral=True, thread_id=None):
     """Build clean non-interactive Codex CLI invocation for single-turn or multi-turn resume."""
-    effort = 'low' if thinking in ('off', 'minimal') else ('high' if thinking in ('xhigh', 'max') else thinking)
+    effort = validate_codex_effort(thinking)
     if thread_id is None:
         flags = [*CODEX_CLEAN_FLAGS]
         if ephemeral:
@@ -102,6 +121,8 @@ def timing_breakdown(records, line_timestamps, *, backend='pi'):
 
 
 def parse_codex_events(raw):
+    if not raw:
+        return
     if not raw.endswith(b'\n'):
         raise ValueError('truncated Codex JSONL')
     for line in raw.split(b'\n')[:-1]:
@@ -113,31 +134,127 @@ def parse_codex_events(raw):
         yield record
 
 
-def summarize_codex(raw, *, line_timestamps=None, visible_pass=VISIBLE_PASS):
-    """Parse `codex exec --json` output into the normalized Pi Reins metrics schema."""
+def _normalize_codex_thread_usage(
+    thread_snapshots: dict[str, list[dict[str, Any]]],
+    *,
+    turn_completed: int,
+    complete: bool,
+) -> tuple[dict[str, int | None], dict[str, int | None], str, str, int]:
+    """Validate and normalize per-thread cumulative usage snapshots strictly.
+
+    Returns:
+      (assistant_reported_tokens, observed_tokens, usage_status, cache_write_reporting, unmetered_turns)
+    """
+    empty_tokens: dict[str, int | None] = {k: None for k in TOKEN_FIELDS}
+    if not thread_snapshots:
+        status = 'missing' if turn_completed > 0 else 'missing'
+        return dict(empty_tokens), dict(empty_tokens), status, 'unavailable', turn_completed
+
+    final_snapshots: list[dict[str, Any]] = []
+    unmetered_turns = 0
+    invalid = False
+
+    for snaps in thread_snapshots.values():
+        prev_in: int | None = None
+        prev_out: int | None = None
+        valid_thread_snaps: list[dict[str, Any]] = []
+        for u in snaps:
+            if not isinstance(u, dict) or not u:
+                unmetered_turns += 1
+                continue
+            inp = u.get('input_tokens')
+            out = u.get('output_tokens')
+            if not telemetry.is_nonneg_int(inp) or not telemetry.is_nonneg_int(out):
+                invalid = True
+                break
+            if (inp + out) == 0:
+                unmetered_turns += 1
+                continue
+            # Check monotonic non-decreasing cumulative usage within the same thread
+            if prev_in is not None and inp < prev_in:
+                invalid = True
+                break
+            if prev_out is not None and out < prev_out:
+                invalid = True
+                break
+            cached = u.get('cached_input_tokens')
+            if cached is not None:
+                if not telemetry.is_nonneg_int(cached) or cached > inp:
+                    invalid = True
+                    break
+            cwrite = u.get('cache_write_input_tokens')
+            if cwrite is not None and not telemetry.is_nonneg_int(cwrite):
+                invalid = True
+                break
+            prev_in, prev_out = inp, out
+            valid_thread_snaps.append(u)
+        if invalid:
+            break
+        if valid_thread_snaps:
+            final_snapshots.append(valid_thread_snaps[-1])
+
+    if invalid:
+        return dict(empty_tokens), dict(empty_tokens), 'invalid', 'unavailable', unmetered_turns
+
+    if not final_snapshots:
+        return dict(empty_tokens), dict(empty_tokens), 'missing', 'unavailable', unmetered_turns
+
+    total_in_raw = sum(u['input_tokens'] for u in final_snapshots)
+    out_toks = sum(u['output_tokens'] for u in final_snapshots)
+
+    has_all_cached = all('cached_input_tokens' in u and u['cached_input_tokens'] is not None for u in final_snapshots)
+    if has_all_cached:
+        cache_read: int | None = sum(u['cached_input_tokens'] for u in final_snapshots)
+        uncached_in: int | None = total_in_raw - cache_read
+    else:
+        cache_read = None
+        uncached_in = None
+
+    has_any_cwrite = any('cache_write_input_tokens' in u and u['cache_write_input_tokens'] is not None for u in final_snapshots)
+    has_all_cwrite = all('cache_write_input_tokens' in u and u['cache_write_input_tokens'] is not None for u in final_snapshots)
+    if has_all_cwrite:
+        cache_write: int | None = sum(u['cache_write_input_tokens'] for u in final_snapshots)
+        cache_write_reporting = 'reported'
+    else:
+        cache_write = None
+        cache_write_reporting = 'partial' if has_any_cwrite else 'unavailable'
+
+    observed: dict[str, int | None] = {
+        'input': uncached_in,
+        'output': out_toks,
+        'cacheRead': cache_read,
+        'cacheWrite': cache_write,
+        'totalTokens': total_in_raw + out_toks,
+    }
+
+    if not complete or unmetered_turns > 0:
+        usage_status = 'partial'
+    elif not has_all_cached:
+        usage_status = 'partial'
+    else:
+        usage_status = 'complete'
+
+    reported = dict(observed) if usage_status == 'complete' else dict(observed)
+    return reported, observed, usage_status, cache_write_reporting, unmetered_turns
+
+
+def summarize_codex(raw, *, line_timestamps=None, visible_pass=VISIBLE_PASS, allow_partial=False):
+    """Parse `codex exec --json` output into the normalized v3 Pi Reins metrics schema."""
+    if allow_partial and raw and not raw.endswith(b'\n'):
+        last_nl = raw.rfind(b'\n')
+        raw = raw[:last_nl + 1] if last_nl >= 0 else b''
     records = list(parse_codex_events(raw))
     thread_id = None
     assistant_messages = 0
-    tool_calls = 0
-    tool_errors = 0
-    shell_nonzero_exits = 0
-    non_shell_tool_errors = 0
-    edit_errors = 0
     retries = 0
-    visible_exact = 0
-    visible_exact_ok = 0
-    marked_checks = 0
-    read_cmds = []
     turn_completed = 0
     turn_failed = False
-    error_messages = []
-    # Codex CLI 0.174.0 emits session-cumulative total_token_usage in turn.completed.usage
-    # across resumed turns of the same thread_id. Keep only the latest turn.completed usage
-    # per thread_id to avoid double-counting on multi-turn `codex exec resume` runs.
-    thread_usage = {}
+    error_messages: list[tuple[int, str]] = []
+    last_completed_idx = -1
+    thread_snapshots: dict[str, list[dict[str, Any]]] = {}
     current_thread = None
 
-    for rec in records:
+    for idx, rec in enumerate(records):
         ev = rec['type']
         if ev == 'thread.started' and isinstance(rec.get('thread_id'), str):
             thread_id = rec['thread_id']
@@ -145,117 +262,85 @@ def summarize_codex(raw, *, line_timestamps=None, visible_pass=VISIBLE_PASS):
         elif ev == 'error':
             msg = str(rec.get('message') or '')
             if msg:
-                error_messages.append(msg)
+                error_messages.append((idx, msg))
                 if 'reconnecting' in msg.lower():
                     retries += 1
         elif ev == 'turn.failed':
             turn_failed = True
             msg = str((rec.get('error') or {}).get('message') or rec.get('message') or '')
             if msg:
-                error_messages.append(msg)
+                error_messages.append((idx, msg))
         elif ev == 'turn.completed':
             turn_completed += 1
-            thread_usage[current_thread or f'__anon_{turn_completed}'] = rec.get('usage') or {}
+            last_completed_idx = idx
+            key = current_thread or f'__anon_{turn_completed}'
+            thread_snapshots.setdefault(key, []).append(rec.get('usage') or {})
         elif ev == 'item.completed':
             item = rec.get('item') or {}
             itype = item.get('type')
             if itype == 'agent_message':
                 assistant_messages += 1
-            elif itype == 'command_execution':
-                tool_calls += 1
-                cmd = str(item.get('command') or '').strip()
-                exit_code = item.get('exit_code')
-                is_err = (item.get('status') == 'failed') or (type(exit_code) is int and exit_code != 0)
-                if is_err:
-                    tool_errors += 1
-                    shell_nonzero_exits += 1
-                    if 'apply_patch' in cmd:
-                        edit_errors += 1
-                if cmd == 'python3 check.py':
-                    visible_exact += 1
-                    if not is_err:
-                        visible_exact_ok += 1
-                out_text = str(item.get('aggregated_output') or '')
-                if not is_err and visible_pass in out_text.splitlines():
-                    marked_checks += 1
-                if READ_CMD_RE.match(cmd):
-                    read_cmds.append(cmd)
-            elif itype == 'file_change':
-                tool_calls += 1
-                if item.get('status') == 'failed':
-                    tool_errors += 1
-                    non_shell_tool_errors += 1
-                    edit_errors += 1
-            elif itype == 'mcp_tool_call':
-                tool_calls += 1
-                if item.get('status') == 'failed' or item.get('error'):
-                    tool_errors += 1
-                    non_shell_tool_errors += 1
             elif itype == 'error':
                 msg = str(item.get('message') or '')
                 if msg:
-                    error_messages.append(msg)
+                    error_messages.append((idx, msg))
 
-    combined_errors = '\n'.join(error_messages)
-    provider_signal = classify_provider_signal(combined_errors)
-    rate_limited = provider_signal == 'quota_or_rate_limit'
-    retry_after = parse_retry_after_seconds(combined_errors) if rate_limited else None
+    # Separate terminal/unrecovered errors from transient errors that recovered before turn.completed
+    unrecovered_errors = [msg for idx, msg in error_messages if idx > last_completed_idx]
+    recovered_errors = [msg for idx, msg in error_messages if idx <= last_completed_idx]
+    unrecovered_text = '\n'.join(unrecovered_errors)
+    all_error_text = '\n'.join(msg for _, msg in error_messages)
 
-    usage_rows = list(thread_usage.values())
-    measured = bool(usage_rows) and all(
-        type(u.get('input_tokens')) is int and u['input_tokens'] >= 0
-        and type(u.get('output_tokens')) is int and u['output_tokens'] >= 0
-        and (u['input_tokens'] + u['output_tokens']) > 0
-        for u in usage_rows
-    )
-    if measured:
-        total_in_raw = sum(u['input_tokens'] for u in usage_rows)
-        cached_vals = [u.get('cached_input_tokens', 0) for u in usage_rows]
-        write_vals = [u.get('cache_write_input_tokens', 0) for u in usage_rows]
-        if all(type(v) is int and v >= 0 for v in cached_vals):
-            cache_read = sum(cached_vals)
-            uncached_in = max(0, total_in_raw - cache_read)
-        else:
-            cache_read = None
-            uncached_in = None
-        cache_write = sum(write_vals) if all(type(v) is int and v >= 0 for v in write_vals) else None
-        out_toks = sum(u['output_tokens'] for u in usage_rows)
-        tokens = {
-            'input': uncached_in,
-            'output': out_toks,
-            'cacheRead': cache_read,
-            'cacheWrite': cache_write,
-            'totalTokens': total_in_raw + out_toks,
-        }
+    terminal_signal = classify_provider_signal(unrecovered_text)
+    any_signal = classify_provider_signal(all_error_text)
+    recovered_provider_signal = classify_provider_signal('\n'.join(recovered_errors)) if recovered_errors else None
+
+    # A turn that saw a transient 429 and then completed cleanly is NOT rate_limited!
+    recovered_cleanly = bool(thread_id) and turn_completed > 0 and not turn_failed and not unrecovered_errors
+    if recovered_cleanly:
+        provider_signal = None
+        rate_limited = False
+        retry_after = None
     else:
-        tokens = {k: None for k in TOKEN_FIELDS}
+        provider_signal = terminal_signal or any_signal
+        rate_limited = provider_signal == 'quota_or_rate_limit'
+        retry_after = parse_retry_after_seconds(unrecovered_text or all_error_text) if rate_limited else None
 
-    cache_hit_ratio = None
-    if type(tokens['input']) is int and type(tokens['cacheRead']) is int and (tokens['input'] + tokens['cacheRead']) > 0:
-        cache_hit_ratio = round(tokens['cacheRead'] / (tokens['input'] + tokens['cacheRead']), 4)
+    complete = bool(thread_id) and turn_completed > 0 and not turn_failed and not rate_limited
 
+    reported_tokens, observed_tokens, usage_status, cache_write_reporting, unmetered_turns = (
+        _normalize_codex_thread_usage(
+            thread_snapshots,
+            turn_completed=turn_completed,
+            complete=complete,
+        )
+    )
+    cache_hit_ratio = telemetry.compute_cache_hit_ratio(reported_tokens)
+    tool_summary = telemetry.summarize_tools_codex(records, visible_pass=visible_pass)
     active_seconds, backoff_seconds = timing_breakdown(records, line_timestamps, backend='codex')
+
     return {
         'thread_id': thread_id,
-        'repeated_identical_read_requests': len(read_cmds) - len(set(read_cmds)),
-        'visible_check_pass_markers': marked_checks,
-        'visible_check_calls_exact': visible_exact,
-        'visible_check_non_error_exact': visible_exact_ok,
-        'complete': bool(thread_id) and turn_completed > 0 and not turn_failed and not rate_limited,
+        'complete': complete,
         'provider_signal': provider_signal,
+        'recovered_provider_signal': recovered_provider_signal,
         'rate_limited': rate_limited,
         'retry_after_seconds': retry_after,
         'assistant_messages': assistant_messages,
-        'tool_calls': tool_calls,
-        'tool_errors': tool_errors,
-        'shell_nonzero_exits': shell_nonzero_exits,
-        'non_shell_tool_errors': non_shell_tool_errors,
-        'edit_errors': edit_errors,
-        'tool_error_rate': round(tool_errors / tool_calls, 4) if tool_calls else 0.0,
         'retries': retries,
-        'compactions': 0,
-        'assistant_reported_tokens': tokens,
+        'compactions': None,  # Unobservable in Codex CLI JSONL
+        'assistant_reported_tokens': reported_tokens,
+        'observed_tokens': observed_tokens,
+        'usage_status': usage_status,
+        'cache_write_reporting': cache_write_reporting,
+        'unmetered_turns': unmetered_turns,
+        'usage_components': {
+            'assistant': observed_tokens,
+            'compaction': None,
+            'reviewer': None,
+        },
         'cache_hit_ratio': cache_hit_ratio,
         'active_seconds': active_seconds,
         'backoff_seconds': backoff_seconds,
+        **tool_summary,
     }

@@ -529,11 +529,12 @@ class BenchmarkV2Tests(unittest.TestCase):
     def test_resume_after_edit_admission_phases_constraints_and_reference(self):
         raw_tasks = json.loads(run.SUITES['resume-after-edit'].read_text(encoding='utf-8'))
         stateful_trial.validate_stateful_tasks(raw_tasks)
-        self.assertEqual([t['id'] for t in raw_tasks], [
+        baseline_ids = [
             'auth-token-v2-rollout',
             'event-bus-schema-evolution',
             'inventory-pricing-v2-migration',
-        ])
+        ]
+        self.assertEqual([t['id'] for t in raw_tasks[:3]], baseline_ids)
         self.assertTrue(all(t['split'] == 'dev' for t in raw_tasks))
 
         phase_one = {
@@ -829,7 +830,7 @@ def create_quote(items, *, customer_bps=0, currency='USD'):
 
         with tempfile.TemporaryDirectory() as folder:
             env = run.clean_env(folder)
-            for spec in raw_tasks:
+            for spec in [t for t in raw_tasks if t['id'] in baseline_ids]:
                 task = stateful_trial.task_fixture(spec)
                 work = Path(folder) / spec['id']
                 work.mkdir()

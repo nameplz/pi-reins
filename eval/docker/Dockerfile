@@ -21,7 +21,7 @@ RUN apt-get update \
  && pi --version \
  && codex --version
 WORKDIR /opt/reins
-COPY eval/run.py eval/report.py eval/codex_adapter.py eval/swebench_contracts.py eval/compaction_trial.py eval/external_trial.py eval/swebench_adapter.py eval/tbench_adapter.py eval/stateful_trial.py eval/compaction.json eval/tasks.json eval/maintenance.json eval/medium_dev.json eval/project.json eval/project-long.json eval/upstream.json eval/stateful.json eval/resume_after_edit.json ./eval/
+COPY eval/run.py eval/report.py eval/plan.py eval/workspace.py eval/telemetry.py eval/merge_runs.py eval/export_submission.py eval/codex_adapter.py eval/compaction_trial.py eval/external_trial.py eval/swebench_adapter.py eval/tbench_adapter.py eval/stateful_trial.py eval/pricing.json eval/compaction.json eval/tasks.json eval/maintenance.json eval/medium_dev.json eval/project.json eval/project-long.json eval/upstream.json eval/stateful.json eval/resume_after_edit.json ./eval/
 COPY eval/candidates/compaction-hint.ts eval/candidates/behavior-probe.ts eval/candidates/diff-reviewer.ts eval/candidates/contract-check.ts ./eval/candidates/
 COPY prompts/reins-verify.md ./prompts/
 ENV HOME=/tmp/reins-home PI_CODING_AGENT_DIR=/tmp/reins-home/agent CODEX_HOME=/tmp/reins-home/codex PATH=/opt/reins-venv/bin:$PATH

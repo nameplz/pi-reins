@@ -17,6 +17,10 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
+import plan as plan_mod
+import telemetry
+import workspace as ws
+
 ROOT = Path(__file__).resolve().parents[1]
 TASKS = ROOT / 'eval/tasks.json'
 PROJECT_TASKS = ROOT / 'eval/project.json'
@@ -30,44 +34,63 @@ SUITES = {'smoke': TASKS, 'maintenance': ROOT / 'eval/maintenance.json', 'medium
           'stateful': ROOT / 'eval/stateful.json',
           'resume-after-edit': ROOT / 'eval/resume_after_edit.json'}
 STATEFUL_SUITES = ('stateful', 'resume-after-edit')
-PLAN_HASH_KEYS = ('pi', 'codex', 'model', 'thinking', 'suite', 'split', 'repeats',
-                  'seconds_per_run', 'arms', 'task_ids', 'fixtures_sha256', 'force_compact')
-VALID_RESUMABLE_STATUSES = ('pass', 'grade_failed', 'scope_violation', 'submitted')
+PLAN_HASH_KEYS = plan_mod.LEGACY_V2_PLAN_HASH_KEYS
+VALID_RESUMABLE_STATUSES = ('pass', 'grade_failed', 'scope_violation', 'submitted', 'timeout', 'ungradable')
 
 
 def compute_plan_hash(header):
-    """Compute a deterministic SHA-256 identity for an experiment plan header."""
-    canonical = {k: header.get(k) for k in PLAN_HASH_KEYS}
-    return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+    """Compute a deterministic SHA-256 identity for an experiment plan header (v2 or v3)."""
+    return plan_mod.compute_plan_hash(header)
 
 
-def load_resumable_state(resume_path, expected_header, scheduled, *, submission_dir=None):
-    """Validate an interrupted JSONL against expected_header and return (preserved_rows, remaining_slots)."""
-    import external_trial
-    raw_lines = [line for line in Path(resume_path).read_text(encoding='utf-8').splitlines() if line.strip()]
+def load_resumable_state(resume_path, expected_header, scheduled, *, submission_dir=None,
+                         recover_truncated_tail=False):
+    """Validate an interrupted JSONL against expected_header and return (preserved_rows, remaining_slots).
+
+    Always recalculates plan_hash from canonical fields, rejects duplicate/out-of-plan slots,
+    preserves timeout rows as terminal, and never deletes corrupt submission tars during validation.
+    """
+    raw_text = Path(resume_path).read_text(encoding='utf-8')
+    if raw_text and not raw_text.endswith('\n'):
+        if not recover_truncated_tail:
+            raise ValueError('resume file has truncated trailing line (pass --recover-truncated-tail to recover)')
+        last_nl = raw_text.rfind('\n')
+        raw_text = raw_text[:last_nl + 1] if last_nl >= 0 else ''
+    raw_lines = [line for line in raw_text.splitlines() if line.strip()]
     if not raw_lines:
         raise ValueError('resume file is empty')
     prior_header = json.loads(raw_lines[0])
     if prior_header.get('type') != 'experiment':
         raise ValueError('resume file missing experiment header')
     expected_hash = compute_plan_hash(expected_header)
-    prior_hash = prior_header.get('plan_hash') or compute_plan_hash(prior_header)
-    if prior_hash != expected_hash:
+    recalculated_prior = compute_plan_hash(prior_header)
+    stored_prior = prior_header.get('plan_hash')
+    if stored_prior is not None and stored_prior != recalculated_prior:
+        raise ValueError('resume header plan_hash does not match recalculated canonical hash')
+    if recalculated_prior != expected_hash:
         raise ValueError('resume plan_hash mismatch; refusing to mix incompatible runs')
+
+    scheduled_keys = {(task['id'], arm, repetition) for task, arm, repetition in scheduled}
     valid_by_slot = {}
-    for line in raw_lines[1:]:
-        row = json.loads(line)
+    seen_slots = set()
+    for line_no, line in enumerate(raw_lines[1:], start=2):
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError as err:
+            raise ValueError(f'malformed JSON in resume file line {line_no}: {err}') from err
         slot = (row.get('task'), row.get('arm'), row.get('repetition'))
+        if slot not in scheduled_keys:
+            raise ValueError(f'out-of-plan slot in resume file: {slot!r}')
+        if slot in seen_slots:
+            raise ValueError(f'duplicate slot in resume file: {slot!r}')
+        seen_slots.add(slot)
         if row.get('status') not in VALID_RESUMABLE_STATUSES:
             continue
         if row.get('status') == 'submitted' and submission_dir is not None:
-            sub_name = row.get('submission')
-            sub_sha = row.get('submission_sha256')
-            sub_path = Path(submission_dir) / sub_name if isinstance(sub_name, str) else None
-            if (sub_path is None or not sub_path.is_file() or sub_path.is_symlink()
-                    or external_trial.sha256(sub_path) != sub_sha):
-                if sub_path is not None and sub_path.is_file() and not sub_path.is_symlink():
-                    sub_path.unlink(missing_ok=True)
+            try:
+                plan_mod.validate_submission_file(row, Path(submission_dir))
+            except ValueError:
+                # Never auto-delete corrupt/missing tarballs during resume validation; re-run slot cleanly
                 continue
         valid_by_slot[slot] = row
     preserved = []
@@ -94,42 +117,16 @@ def clean_env(home):
             'PYTHONDONTWRITEBYTECODE': '1', 'GIT_CONFIG_NOSYSTEM': '1'}
 
 
+def command_capture(argv, cwd, env, seconds, *, stdin=None, merge_stderr=False):
+    """Capture bounded stdout into CommandResult, preserving all complete LF lines on timeout/overflow."""
+    return telemetry.run_command_capture(
+        argv, cwd, env, seconds, stdin=stdin, merge_stderr=merge_stderr, max_stream=MAX_STREAM,
+    )
+
+
 def command_timed(argv, cwd, env, seconds, *, stdin=None, merge_stderr=False):
     """Capture bounded stdout and monotonic arrival timestamps per newline-delimited JSONL record."""
-    start = time.monotonic()
-    with subprocess.Popen(argv, cwd=cwd, env=env, start_new_session=True,
-                          stdin=stdin if stdin is not None else subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL) as proc:
-        output = bytearray()
-        timestamps = []
-        try:
-            with selectors.DefaultSelector() as selection:
-                selection.register(proc.stdout, selectors.EVENT_READ)
-                while True:
-                    left = seconds - (time.monotonic() - start)
-                    if left <= 0 or not selection.select(left):
-                        return 'timeout', None, b'', []
-                    chunk = os.read(proc.stdout.fileno(), 65536)
-                    if not chunk:
-                        break
-                    now = time.monotonic()
-                    output.extend(chunk)
-                    if len(output) > MAX_STREAM:
-                        return 'output_limit', None, b'', []
-                    newlines = chunk.count(b'\n')
-                    if newlines:
-                        timestamps.extend([now] * newlines)
-            left = max(0, seconds - (time.monotonic() - start))
-            try:
-                return 'exited', proc.wait(timeout=left), bytes(output), timestamps
-            except subprocess.TimeoutExpired:
-                return 'timeout', None, b'', []
-        finally:
-            # This is cleanup, not containment: a child could create another process group.
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+    return command_capture(argv, cwd, env, seconds, stdin=stdin, merge_stderr=merge_stderr).as_legacy_timed_tuple()
 
 
 def command(argv, cwd, env, seconds, *, stdin=None, merge_stderr=False):
@@ -138,19 +135,26 @@ def command(argv, cwd, env, seconds, *, stdin=None, merge_stderr=False):
     return outcome, code, output
 
 
-def events(raw):
+def events(raw, *, allow_partial=False):
+    if not raw:
+        return
     if not raw.endswith(b'\n'):
-        raise ValueError('truncated JSONL')
+        if not allow_partial:
+            raise ValueError('truncated JSONL')
+        last_nl = raw.rfind(b'\n')
+        raw = raw[:last_nl + 1] if last_nl >= 0 else b''
     for line in raw.split(b'\n')[:-1]:
+        if not line.strip():
+            continue
         record = json.loads(line)
         if not isinstance(record, dict) or not isinstance(record.get('type'), str):
             raise ValueError('invalid event')
         yield record
 
 
-def summarize(raw, *, line_timestamps=None):
+def summarize(raw, *, line_timestamps=None, allow_partial=False):
     import codex_adapter
-    records = list(events(raw))
+    records = list(events(raw, allow_partial=allow_partial))
     assistant = [(i, e['message']) for i, e in enumerate(records)
                  if e['type'] == 'message_end' and isinstance(e.get('message'), dict)
                  and e['message'].get('role') == 'assistant']
@@ -163,74 +167,65 @@ def summarize(raw, *, line_timestamps=None):
     retry_after = codex_adapter.parse_retry_after_seconds(failure) if rate_limited else None
     usage = []
     unmetered_retries = 0
+    invalid_usage = False
     for index, (event_index, message) in enumerate(assistant):
         reported = message.get('usage') or {}
         next_index = assistant[index + 1][0] if index + 1 < len(assistant) else event_index
         if (message.get('stopReason') == 'error' and all(reported.get(k) in (None, 0) for k in TOKEN_FIELDS)
                 and any(e['type'] == 'auto_retry_start' for e in records[event_index + 1:next_index])):
-            # Pi can emit a synthetic zero-usage provider error before a successful retry.
-            # It is not a provider usage sample. Track the gap without discarding observed usage.
             unmetered_retries += 1
             continue
+        # Validate non-bool non-negative ints when present
+        for k in TOKEN_FIELDS:
+            v = reported.get(k)
+            if v is not None and not telemetry.is_nonneg_int(v):
+                invalid_usage = True
         usage.append(reported)
-    measured = bool(usage) and all(type(u.get('totalTokens')) is int and u['totalTokens'] > 0 for u in usage)
+    complete = (bool(records) and records[0]['type'] == 'session' and bool(messages)
+                and settled.get('aborted') is False and messages[-1].get('stopReason') == 'stop')
+    measured = (not invalid_usage) and bool(usage) and all(
+        telemetry.is_nonneg_int(u.get('totalTokens')) and u['totalTokens'] > 0 for u in usage
+    )
     tokens = {}
     for key in TOKEN_FIELDS:
         values = [u.get(key) for u in usage]
-        tokens[key] = sum(values) if measured and all(type(v) is int and v >= 0 for v in values) else None
-    visible_calls = {e.get('toolCallId') for e in records if e['type'] == 'tool_execution_start'
-                     and e.get('toolName') == 'bash' and e.get('toolCallId')
-                     and ((e.get('args') or {}).get('command') or '').strip() == 'python3 check.py'}
-    observed_checks = [e for e in records if e['type'] == 'tool_execution_end'
-                       and e.get('toolCallId') in visible_calls]
-    marked_checks = sum(
-        e['type'] == 'tool_execution_end' and e.get('toolName') == 'bash' and e.get('isError') is False
-        and any(block.get('type') == 'text' and VISIBLE_PASS in str(block.get('text', '')).splitlines()
-                for block in (e.get('result') or {}).get('content', []))
-        for e in records
-    )
-    reads = [json.dumps(e.get('args'), sort_keys=True) for e in records
-             if e['type'] == 'tool_execution_start' and e.get('toolName') == 'read']
-    tool_calls = sum(e['type'] == 'tool_execution_start' for e in records)
-    tool_errors = sum(e['type'] == 'tool_execution_end' and e.get('isError') is True for e in records)
-    shell_nonzero_exits = sum(
-        e['type'] == 'tool_execution_end' and e.get('isError') is True and e.get('toolName') == 'bash'
-        for e in records
-    )
-    non_shell_tool_errors = tool_errors - shell_nonzero_exits
-    edit_errors = sum(
-        e['type'] == 'tool_execution_end' and e.get('isError') is True
-        and e.get('toolName') in ('edit', 'write')
-        for e in records
-    )
-    cache_hit_ratio = None
-    if type(tokens['input']) is int and type(tokens['cacheRead']) is int and (tokens['input'] + tokens['cacheRead']) > 0:
-        cache_hit_ratio = round(tokens['cacheRead'] / (tokens['input'] + tokens['cacheRead']), 4)
+        tokens[key] = sum(values) if measured and all(telemetry.is_nonneg_int(v) for v in values) else None
+
+    if invalid_usage:
+        usage_status = 'invalid'
+    elif not usage or tokens['totalTokens'] is None:
+        usage_status = 'missing'
+    elif not complete or unmetered_retries > 0:
+        usage_status = 'partial'
+    else:
+        usage_status = 'complete'
+
+    cache_hit_ratio = telemetry.compute_cache_hit_ratio(tokens)
+    tool_summary = telemetry.summarize_tools_pi(records, visible_pass=VISIBLE_PASS)
     active_seconds, backoff_seconds = codex_adapter.timing_breakdown(records, line_timestamps, backend='pi')
     return {
-        'repeated_identical_read_requests': len(reads) - len(set(reads)),
-        'visible_check_pass_markers': marked_checks,
-        'visible_check_calls_exact': len(visible_calls),
-        'visible_check_non_error_exact': sum(e.get('isError') is False for e in observed_checks),
-        'complete': (bool(records) and records[0]['type'] == 'session' and bool(messages)
-                     and settled.get('aborted') is False and messages[-1].get('stopReason') == 'stop'),
+        'complete': complete,
         'provider_signal': provider_signal,
         'rate_limited': rate_limited,
         'retry_after_seconds': retry_after,
         'assistant_messages': len(messages),
-        'tool_calls': tool_calls,
-        'tool_errors': tool_errors,
-        'shell_nonzero_exits': shell_nonzero_exits,
-        'non_shell_tool_errors': non_shell_tool_errors,
-        'edit_errors': edit_errors,
-        'tool_error_rate': round(tool_errors / tool_calls, 4) if tool_calls else 0.0,
         'retries': sum(e['type'] == 'auto_retry_start' for e in records),
         'compactions': sum(e['type'] == 'compaction_start' for e in records),
         'assistant_reported_tokens': tokens,
+        'observed_tokens': dict(tokens),
+        'usage_status': usage_status,
+        'cache_write_reporting': 'reported' if tokens.get('cacheWrite') is not None else 'unavailable',
+        'unmetered_turns': unmetered_retries,
+        'unmetered_assistant_retries': unmetered_retries,
+        'usage_components': {
+            'assistant': dict(tokens),
+            'compaction': None,
+            'reviewer': None,
+        },
         'cache_hit_ratio': cache_hit_ratio,
         'active_seconds': active_seconds,
         'backoff_seconds': backoff_seconds,
-        'unmetered_assistant_retries': unmetered_retries,
+        **tool_summary,
     }
 
 
@@ -340,12 +335,23 @@ def grade(work, task, snapshot, env):
     return 'pass' if code == 0 and marker.encode() in output.splitlines() else 'grade_failed'
 
 
-def run_one(pi, agent, model, thinking, seconds, task, arm, repetition, scratch, env, *, codex_bin=None, codex_env=None):
+def run_one(pi, agent, model, thinking, seconds, task, arm, repetition, scratch, env, *,
+            codex_bin=None, codex_env=None, slot_index=None):
     import codex_adapter
+    start = time.monotonic()
+    setup_seconds = None
+    agent_wall_seconds = None
+    grade_seconds = None
     with tempfile.TemporaryDirectory(dir=scratch) as folder:
         work = Path(folder)
+        t_setup0 = time.monotonic()
         snapshot = prepare(work, task)
-        prompt = task['prompt'] + ' The provided visible check is `python3 check.py`.'
+        before_snap = ws.snapshot_workspace(work)
+        setup_seconds = time.monotonic() - t_setup0
+
+        protected = sorted(p for p in ('check.py',) if p in snapshot[0] and p not in snapshot[1])
+        scope_note = ws.render_scope_policy(sorted(snapshot[1]), protected=protected)
+        prompt = task['prompt'] + ' The provided visible check is `python3 check.py`.\n\n' + scope_note
         if arm == 'codex':
             _, _, model_id = model.partition('/')
             argv = codex_adapter.build_codex_argv(codex_bin, model_id, thinking, prompt, ephemeral=True)
@@ -358,29 +364,94 @@ def run_one(pi, agent, model, thinking, seconds, task, arm, repetition, scratch,
             argv = [pi, '--agent-dir', str(agent), *CLEAN_FLAGS, *flags, '--mode', 'json',
                     '--tools', 'read,bash,edit,write', '--model', model, '--thinking', thinking, '--', prompt]
             run_env = env
-        start = time.monotonic()
-        outcome, code, stream, timestamps = command_timed(argv, work, run_env, seconds)
-        elapsed = round(time.monotonic() - start, 3)
+
+        capture = command_capture(argv, work, run_env, seconds)
+        agent_wall_seconds = capture.wall_seconds
+        outcome = capture.outcome
+        code = capture.exit_code
+        stream = capture.raw_bytes
+        timestamps = capture.line_timestamps
+
         metrics = None
-        if outcome == 'exited':
+        execution_status = outcome
+        functional_status = 'not_run'
+        scope_status = 'unknown'
+        constraint_status = 'not_applicable'
+        strict_status = 'fail'
+        checks = None
+        ws_diag = None
+
+        if stream:
             try:
-                metrics = (codex_adapter.summarize_codex(stream, line_timestamps=timestamps)
-                           if arm == 'codex' else summarize(stream, line_timestamps=timestamps))
+                metrics = (
+                    codex_adapter.summarize_codex(stream, line_timestamps=timestamps, allow_partial=(outcome != 'exited'))
+                    if arm == 'codex'
+                    else summarize(stream, line_timestamps=timestamps, allow_partial=(outcome != 'exited'))
+                )
             except (ValueError, AttributeError, TypeError):
-                outcome = 'invalid_jsonl'
+                if outcome == 'exited':
+                    outcome = execution_status = 'invalid_jsonl'
+
+        if outcome == 'exited':
+            if metrics is None:
+                outcome = execution_status = 'invalid_jsonl'
+            elif metrics.get('rate_limited'):
+                outcome = execution_status = 'rate_limited'
+            elif code == 0 and metrics['complete']:
+                execution_status = 'completed'
+                t_grade0 = time.monotonic()
+                grade_task = {**task, 'files': snapshot[0], 'editable': sorted(snapshot[1])}
+                res = ws.grade_local(
+                    grade_task, work, before_snapshot=before_snap, env=env,
+                    run_cmd=command, seconds=15, visible_pass_marker=VISIBLE_PASS,
+                )
+                grade_seconds = time.monotonic() - t_grade0
+                outcome = res['status']
+                functional_status = res['functional_status']
+                scope_status = res['scope_status']
+                constraint_status = res['constraint_status']
+                strict_status = res['strict_status']
+                checks = res['checks']
+                ws_diag = res['workspace']
             else:
-                if metrics.get('rate_limited'):
-                    outcome = 'rate_limited'
-                elif code == 0 and metrics['complete']:
-                    outcome = grade(work, task, snapshot, env)
-                else:
-                    outcome = 'codex_failed' if arm == 'codex' else 'pi_failed'
+                outcome = execution_status = 'codex_failed' if arm == 'codex' else 'pi_failed'
+
+        elapsed = round(time.monotonic() - start, 3)
         active_s = metrics.get('active_seconds') if metrics else None
         backoff_s = metrics.get('backoff_seconds') if metrics else None
-        return {'task': task['id'], 'arm': arm, 'repetition': repetition,
-                'status': outcome, 'pi_seconds': elapsed, 'wall_seconds': elapsed,
-                'active_seconds': active_s, 'backoff_seconds': backoff_s,
-                'pi_exit_code': code, 'metrics': metrics}
+        row = {
+            'slot_index': slot_index,
+            'task': task['id'],
+            'arm': arm,
+            'repetition': repetition,
+            'status': outcome,
+            'execution_status': execution_status,
+            'functional_status': functional_status,
+            'scope_status': scope_status,
+            'constraint_status': constraint_status,
+            'strict_status': strict_status,
+            'pi_seconds': elapsed,
+            'wall_seconds': elapsed,
+            'active_seconds': active_s,
+            'backoff_seconds': backoff_s,
+            'pi_exit_code': code,
+            'usage_status': (metrics.get('usage_status') if metrics else 'missing'),
+            'capture': capture.capture_summary(),
+            'timing': telemetry.build_timing_dict(
+                setup_seconds=setup_seconds,
+                agent_wall_seconds=agent_wall_seconds,
+                active_seconds=active_s,
+                observed_backoff_seconds=backoff_s,
+                grade_seconds=grade_seconds,
+                end_to_end_seconds=elapsed,
+            ),
+            'metrics': metrics,
+        }
+        if checks is not None:
+            row['checks'] = checks
+        if ws_diag is not None:
+            row['workspace'] = ws_diag
+        return row
 
 
 def recovery_fixture(tasks):
@@ -480,10 +551,11 @@ def default_settings(path):
 
 
 def main():
+    import codex_adapter
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--pi', default='pi', help='Pi 1.9.1 executable (not a custom wrapper)')
     parser.add_argument('--codex', default='codex', help='Codex CLI 0.174.0 executable for --candidate codex')
-    parser.add_argument('--agent-dir', required=True, type=Path)
+    parser.add_argument('--agent-dir', type=Path, help='disposable Pi agent profile directory (required unless --plan-only)')
     parser.add_argument('--codex-home', type=Path, help='disposable CODEX_HOME directory for --candidate codex')
     parser.add_argument('--model', required=True, help='exact openai/<id> or openai-codex/<id>')
     parser.add_argument('--thinking', choices=['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], required=True)
@@ -507,20 +579,50 @@ def main():
     parser.add_argument('--external-evidence', type=Path, help='matched independent stock failures for a gated external dev comparison')
     parser.add_argument('--split', choices=['dev', 'holdout'], default='dev')
     parser.add_argument('--repeats', type=int, choices=range(1, 6), default=2)
-    parser.add_argument('--seconds', type=int, default=120)
-    parser.add_argument('--output', type=Path, required=True, help='new JSONL results file')
+    parser.add_argument('--seconds', type=int, default=120, help='per-invocation timeout in seconds')
+    parser.add_argument('--trial-seconds', type=int, default=None, help='optional total per-trial timeout budget in seconds')
+    parser.add_argument('--output', type=Path, help='new JSONL results file (required unless --plan-only)')
+    parser.add_argument('--attempts-output', type=Path, default=None, help='optional JSONL attempt ledger recording every attempt')
+    parser.add_argument('--plan-only', action='store_true', help='generate canonical v3 plan JSON with zero auth/model calls and exit')
+    parser.add_argument('--plan-out', type=Path, default=None, help='output path for --plan-only canonical plan JSON')
+    parser.add_argument('--plan', type=Path, default=None, help='existing canonical plan.json to execute (all or --slot-index subset)')
+    parser.add_argument('--slot-index', type=str, default=None, help='slot index or list/range (e.g. "3" or "0,2-4") to run from --plan')
     parser.add_argument('--resume', type=Path, help='interrupted JSONL with matching plan_hash to preserve completed slots and continue')
+    parser.add_argument('--recover-truncated-tail', action='store_true',
+                        help='allow --resume to drop an incomplete final non-LF line')
+    parser.add_argument('--admission', type=Path, default=None,
+                        help='optional offline admission.json receipt verified before OAuth/model checks')
     parser.add_argument('--https-proxy', help='optional isolation-provided HTTP CONNECT proxy URL, without credentials')
     parser.add_argument('--confirm-isolated-and-authorized', action='store_true')
     args = parser.parse_args()
-    if not args.confirm_isolated_and_authorized:
-        parser.error('run only in an isolated environment with explicit permission to use the subscription')
+
+    if args.plan_only:
+        if args.plan_out is None:
+            parser.error('--plan-out is required with --plan-only')
+    else:
+        if not args.confirm_isolated_and_authorized:
+            parser.error('run only in an isolated environment with explicit permission to use the subscription')
+        if args.agent_dir is None:
+            parser.error('--agent-dir is required unless --plan-only is set')
+        if args.output is None:
+            parser.error('--output is required unless --plan-only is set')
+
+    if args.slot_index is not None and args.plan is None:
+        parser.error('--slot-index requires --plan <plan.json>')
+
     if args.suite in (*PINNED_PROJECT_SUITES, 'upstream') and not args.stock_only:
         parser.error('the real repository suites are for stock-only observation before selecting a candidate')
     if args.suite == 'upstream' and not args.upstream_root:
         parser.error('--upstream-root is required for the upstream suite')
     external = args.suite in ('swebench', 'tbench')
     codex_mode = not args.stock_only and args.candidate == 'codex'
+    if codex_mode:
+        try:
+            codex_adapter.validate_codex_effort(args.thinking)
+        except ValueError as err:
+            parser.error(str(err))
+        if args.suite in STATEFUL_SUITES and not args.no_force_compact:
+            parser.error('--no-force-compact is required when comparing --candidate codex on stateful/resume-after-edit suites')
     if external and not codex_mode and (args.split != 'dev' or (args.stock_only and args.repeats != 1)
                      or (not args.stock_only and (args.suite != 'swebench' or args.candidate not in ('behavior_probe', 'diff_reviewer', 'contract_check')
                                                   or args.repeats != 2 or args.external_evidence is None))):
@@ -529,13 +631,13 @@ def main():
         parser.error('head-to-head external Codex comparisons run on dev split first')
     if not external and args.candidate in ('behavior_probe', 'diff_reviewer', 'contract_check'):
         parser.error('this candidate is gated to the external dev experiment')
-    if codex_mode and args.codex_home is None:
+    if codex_mode and not args.plan_only and args.codex_home is None:
         parser.error('--codex-home is required for --candidate codex')
     if args.retry_rate_limit < 0 or args.rate_limit_wait < 0:
         parser.error('--retry-rate-limit and --rate-limit-wait must be non-negative')
-    if external and (args.submission_dir is None or not args.submission_dir.is_dir()
-                     or args.submission_dir.is_symlink() or (not args.resume and any(args.submission_dir.iterdir()))):
-        parser.error('provide an empty --submission-dir for external tasks (or pass --resume); grade outside the OAuth runner')
+    if external and not args.plan_only and (args.submission_dir is None or not args.submission_dir.is_dir()
+                     or args.submission_dir.is_symlink() or (not args.resume and args.slot_index is None and any(args.submission_dir.iterdir()))):
+        parser.error('provide an empty --submission-dir for external tasks (or pass --resume/--slot-index); grade outside the OAuth runner')
     if args.suite == 'swebench' and not args.swebench_root:
         parser.error('--swebench-root is required for the swebench suite')
     if args.suite == 'tbench' and not args.tbench_root:
@@ -546,6 +648,8 @@ def main():
         parser.error('supply an explicit provider/model ID without globs or thinking suffix')
     if not 10 <= args.seconds <= 600:
         parser.error('--seconds must be between 10 and 600')
+    if args.trial_seconds is not None and args.trial_seconds < args.seconds:
+        parser.error('--trial-seconds must be >= --seconds')
     if args.https_proxy:
         try:
             proxy = urlsplit(args.https_proxy)
@@ -556,21 +660,19 @@ def main():
             valid_proxy = False
         if not valid_proxy:
             parser.error('proxy must be http://host:port with no credentials or extra URL components')
-    agent = args.agent_dir.resolve()
-    if (agent == (Path.home() / '.pi/agent').resolve() or not (agent / 'auth.json').is_file()
-            or (agent / 'auth.json').is_symlink()):
-        parser.error('log into a dedicated disposable profile via Pi first')
-    settings = agent / 'settings.json'
-    try:
-        custom_settings = not default_settings(settings)
-    except (OSError, ValueError):
-        parser.error('the disposable profile settings are unreadable or invalid')
-    if (agent / 'models.json').exists() or (agent / 'models.json').is_symlink() or custom_settings:
-        parser.error('the disposable profile must not override models or default settings')
-    pi = shutil.which(args.pi)
-    if not pi:
-        parser.error('Pi executable not found')
-    pi = str(Path(pi).absolute())
+
+    # Verify offline admission receipt BEFORE any OAuth or model check (P2-5)
+    if args.admission is not None:
+        try:
+            receipt = json.loads(args.admission.read_text(encoding='utf-8'))
+            if not isinstance(receipt, dict) or receipt.get('admitted') is not True:
+                raise ValueError('admission receipt is not admitted')
+            current_bundle = plan_mod.compute_runner_bundle_sha256(ROOT / 'eval')
+            if receipt.get('runner_bundle_sha256') and receipt['runner_bundle_sha256'] != current_bundle:
+                raise ValueError('admission receipt runner_bundle_sha256 is stale')
+        except (OSError, ValueError, TypeError) as err:
+            parser.error(f'invalid --admission receipt: {err}')
+
     manifest_path = args.manifest if args.manifest and args.suite in ('swebench', 'tbench', *STATEFUL_SUITES) else SUITES[args.suite]
     fixture_bytes = manifest_path.read_bytes()
     all_tasks = json.loads(fixture_bytes)
@@ -631,7 +733,7 @@ def main():
         from report import report
         candidate = 'compaction_hint'
         tasks = [task_fixture(t) for t in tasks]
-        if not args.stock_only:
+        if not args.stock_only and not args.plan_only:
             try:
                 if args.compaction_baseline is None:
                     raise ValueError('missing baseline')
@@ -649,7 +751,91 @@ def main():
     if args.suite not in ('swebench', 'tbench'):
         for task in tasks:
             fixture(task)  # Fail before model usage on malformed local fixtures.
-    scheduled = list(plan(tasks, args.repeats, stock_only=args.stock_only, candidate=candidate))
+
+    candidate_sha = (
+        hashlib.sha256((ROOT / 'eval/candidates/compaction-hint.ts').read_bytes()).hexdigest()
+        if candidate == 'compaction_hint' and not args.stock_only and args.suite in ('compaction', *STATEFUL_SUITES)
+        else None
+    )
+    if external and not args.stock_only:
+        if candidate == 'behavior_probe':
+            candidate_sha = hashlib.sha256(external_trial.BEHAVIOR_PROBE.read_bytes()).hexdigest()
+        elif candidate == 'diff_reviewer':
+            candidate_sha = external_trial.sha256(external_trial.DIFF_REVIEWER)
+        elif candidate == 'contract_check':
+            candidate_sha = {path.name: external_trial.sha256(path)
+                             for path in (external_trial.CONTRACT_CHECK, external_trial.DIFF_REVIEWER)}
+
+    planned_codex_version = codex_adapter.CODEX_VERSION_FULL if codex_mode else None
+    canonical_plan = plan_mod.build_plan(
+        pi_version=VERSION,
+        codex_version=planned_codex_version,
+        model=args.model,
+        thinking=args.thinking,
+        suite=args.suite,
+        split=args.split,
+        repeats=args.repeats,
+        seconds_per_invocation=args.seconds,
+        trial_seconds=args.trial_seconds,
+        retry_rate_limit=args.retry_rate_limit,
+        rate_limit_wait=args.rate_limit_wait,
+        arms=['stock'] if args.stock_only else ['stock', candidate],
+        force_compact=(not args.no_force_compact) if args.suite in STATEFUL_SUITES else None,
+        tasks=tasks,
+        fixtures_sha256=hashlib.sha256(fixture_bytes).hexdigest(),
+        template_sha256=hashlib.sha256(TEMPLATE.read_bytes()).hexdigest(),
+        candidate_sha256=candidate_sha,
+        scope_policy_sha256=ws.scope_policy_sha256(),
+        eval_dir=ROOT / 'eval',
+        stock_only=args.stock_only,
+        candidate=candidate,
+    )
+
+    if args.plan_only:
+        plan_mod.write_plan(canonical_plan, args.plan_out)
+        print(json.dumps({'plan_hash': canonical_plan['plan_hash'], 'planned_runs': canonical_plan['planned_runs']}))
+        return 0
+
+    if args.plan is not None:
+        try:
+            loaded_plan = plan_mod.load_plan(args.plan)
+            if loaded_plan['plan_hash'] != canonical_plan['plan_hash']:
+                raise ValueError(f'CLI arguments do not match --plan hash ({loaded_plan["plan_hash"]})')
+            canonical_plan = loaded_plan
+        except (OSError, ValueError, TypeError) as err:
+            parser.error(f'invalid --plan: {err}')
+
+    agent = args.agent_dir.resolve()
+    if (agent == (Path.home() / '.pi/agent').resolve() or not (agent / 'auth.json').is_file()
+            or (agent / 'auth.json').is_symlink()):
+        parser.error('log into a dedicated disposable profile via Pi first')
+    settings = agent / 'settings.json'
+    try:
+        custom_settings = not default_settings(settings)
+    except (OSError, ValueError):
+        parser.error('the disposable profile settings are unreadable or invalid')
+    if (agent / 'models.json').exists() or (agent / 'models.json').is_symlink() or custom_settings:
+        parser.error('the disposable profile must not override models or default settings')
+    pi = shutil.which(args.pi)
+    if not pi:
+        parser.error('Pi executable not found')
+    pi = str(Path(pi).absolute())
+
+    tasks_by_id = {t['id']: t for t in tasks}
+    scheduled_slots = canonical_plan['schedule']
+    if args.slot_index is not None:
+        try:
+            selected_indices = set(plan_mod.parse_slot_indices(args.slot_index, len(scheduled_slots)))
+        except ValueError as err:
+            parser.error(str(err))
+        active_slots = [s for s in scheduled_slots if s['slot_index'] in selected_indices]
+    else:
+        selected_indices = None
+        active_slots = list(scheduled_slots)
+
+    scheduled = [(tasks_by_id[s['task']], s['arm'], s['repetition']) for s in active_slots]
+    slot_index_map = {(s['task'], s['arm'], s['repetition']): s['slot_index'] for s in scheduled_slots}
+
     with tempfile.TemporaryDirectory(prefix='reins-eval-') as folder:
         scratch = Path(folder)
         home = scratch / 'home'
@@ -686,40 +872,35 @@ def main():
             codex_env = {**env, 'CODEX_HOME': str(codex_home)}
             c_ver = command([codex_bin, '--version'], scratch, codex_env, 15)
             codex_version = c_ver[2].decode(errors='replace').strip() if c_ver[:2] == ('exited', 0) else None
-            if not codex_version or not codex_version.startswith('codex-cli '):
-                parser.error('failed to verify Codex CLI version')
+            if codex_version != codex_adapter.CODEX_VERSION_FULL:
+                parser.error(f'expected Codex {codex_adapter.CODEX_VERSION_FULL}, got {codex_version!r}')
             c_auth = command([codex_bin, 'login', 'status'], scratch, codex_env, 15, merge_stderr=True)
             if c_auth[:2] != ('exited', 0) or 'logged in' not in c_auth[2].decode(errors='replace').lower():
                 parser.error('Codex CLI is not logged in inside --codex-home')
-        header = {'type': 'experiment', 'pi': VERSION, 'codex': codex_version, 'model': args.model, 'thinking': args.thinking,
-                  'suite': args.suite, 'split': args.split, 'repeats': args.repeats,
-                  'seconds_per_run': args.seconds, 'metrics_schema': 2,
-                  'force_compact': (not args.no_force_compact) if args.suite in STATEFUL_SUITES else None,
-                  'task_ids': [t['id'] for t in tasks], 'planned_runs': len(scheduled),
-                  'arms': ['stock'] if args.stock_only else ['stock', candidate],
-                  'candidate_sha256': (hashlib.sha256((ROOT / 'eval/candidates/compaction-hint.ts').read_bytes()).hexdigest()
-                                       if candidate == 'compaction_hint' and not args.stock_only
-                                       and args.suite in ('compaction', *STATEFUL_SUITES) else None),
-                  'behavior_probe_sha256': (hashlib.sha256(external_trial.BEHAVIOR_PROBE.read_bytes()).hexdigest()
-                                           if external and not args.stock_only and candidate == 'behavior_probe' else None),
-                  'diff_reviewer_sha256': (external_trial.sha256(external_trial.DIFF_REVIEWER)
-                                           if external and not args.stock_only and candidate == 'diff_reviewer' else None),
-                  'contract_check_sha256': ({path.name: external_trial.sha256(path)
-                                             for path in (external_trial.CONTRACT_CHECK, external_trial.DIFF_REVIEWER)}
-                                            if external and not args.stock_only and candidate == 'contract_check' else None),
-                  'source_commit': PROJECT_COMMIT if args.suite in PINNED_PROJECT_SUITES else None,
-                  'processes_per_run': (
-                      max(len(t['turns']) + (0 if args.no_force_compact else len(stateful_trial.compact_turns(t))) for t in tasks)
-                      if args.suite in STATEFUL_SUITES
-                      else {'recovery': 2, 'compaction': 3}.get(args.suite, 1)
-                  ),
-                  'source_commits': ({t['id']: t['source_commit'] for t in tasks} if args.suite == 'upstream'
-                                     else ({t['id']: t['source_commit'] for t in tasks} if external else None)),
-                  'grade_mode': 'separate' if external else 'inline',
-                  'runner_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-                  'fixtures_sha256': hashlib.sha256(fixture_bytes).hexdigest(),
-                  'template_sha256': hashlib.sha256(TEMPLATE.read_bytes()).hexdigest()}
-        header['plan_hash'] = compute_plan_hash(header)
+
+        header = dict(canonical_plan)
+        header.update({
+            'behavior_probe_sha256': (hashlib.sha256(external_trial.BEHAVIOR_PROBE.read_bytes()).hexdigest()
+                                      if external and not args.stock_only and candidate == 'behavior_probe' else None),
+            'diff_reviewer_sha256': (external_trial.sha256(external_trial.DIFF_REVIEWER)
+                                     if external and not args.stock_only and candidate == 'diff_reviewer' else None),
+            'contract_check_sha256': ({path.name: external_trial.sha256(path)
+                                       for path in (external_trial.CONTRACT_CHECK, external_trial.DIFF_REVIEWER)}
+                                      if external and not args.stock_only and candidate == 'contract_check' else None),
+            'source_commit': PROJECT_COMMIT if args.suite in PINNED_PROJECT_SUITES else None,
+            'processes_per_run': (
+                max(len(t['turns']) + (0 if args.no_force_compact else len(stateful_trial.compact_turns(t))) for t in tasks)
+                if args.suite in STATEFUL_SUITES
+                else {'recovery': 2, 'compaction': 3}.get(args.suite, 1)
+            ),
+            'source_commits': ({t['id']: t['source_commit'] for t in tasks} if args.suite == 'upstream'
+                               else ({t['id']: t['source_commit'] for t in tasks} if external else None)),
+            'grade_mode': 'separate' if external else 'inline',
+            'runner_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        })
+        if selected_indices is not None:
+            header['executed_slots'] = sorted(selected_indices)
+
         preserved_rows = []
         to_run = scheduled
         if args.resume:
@@ -727,17 +908,21 @@ def main():
                 preserved_rows, to_run = load_resumable_state(
                     args.resume, header, scheduled,
                     submission_dir=args.submission_dir if external else None,
+                    recover_truncated_tail=args.recover_truncated_tail,
                 )
             except (OSError, ValueError, KeyError, TypeError) as err:
                 parser.error(f'cannot resume from {args.resume}: {err}')
+
+        ledger = telemetry.AttemptLedger(args.attempts_output, plan_hash=header['plan_hash'])
+
         with args.output.open('x', encoding='utf-8') as report:
             def emit(row):
-                print(json.dumps(row), file=report, flush=True)
+                print(json.dumps(row, allow_nan=False), file=report, flush=True)
             emit(header)
             for row in preserved_rows:
                 emit(row)
 
-            def execute_trial(task, arm, repetition):
+            def execute_trial(task, arm, repetition, s_idx):
                 if args.suite == 'recovery':
                     return run_recovery(pi, agent, args.model, args.thinking, args.seconds, task, repetition, scratch, env)
                 if args.suite == 'compaction':
@@ -750,32 +935,56 @@ def main():
                         args.submission_dir, args.suite, sys.modules[__name__],
                         session_candidate=(candidate if not args.stock_only and candidate in
                                            ('diff_reviewer', 'contract_check') else None),
-                        codex_bin=codex_bin, codex_env=codex_env)
+                        codex_bin=codex_bin, codex_env=codex_env, slot_index=s_idx)
                 if args.suite in STATEFUL_SUITES:
                     return stateful_trial.run_stateful_trial(
                         pi, agent, args.model, args.thinking, args.seconds, task, arm,
                         repetition, scratch, env, sys.modules[__name__], track=args.suite,
-                        force_compact=not args.no_force_compact, codex_bin=codex_bin, codex_env=codex_env)
+                        force_compact=not args.no_force_compact, codex_bin=codex_bin, codex_env=codex_env,
+                        slot_index=s_idx, trial_seconds=args.trial_seconds)
                 return run_one(pi, agent, args.model, args.thinking, args.seconds, task, arm, repetition,
-                               scratch, env, codex_bin=codex_bin, codex_env=codex_env)
+                               scratch, env, codex_bin=codex_bin, codex_env=codex_env, slot_index=s_idx)
 
             for task, arm, repetition in to_run:
+                s_idx = slot_index_map[(task['id'], arm, repetition)]
                 attempts = 0
+                slot_attempts = []
                 while True:
-                    row = execute_trial(task, arm, repetition)
-                    if row['status'] == 'rate_limited' and attempts < args.retry_rate_limit:
+                    attempt_num = attempts + 1
+                    row = execute_trial(task, arm, repetition, s_idx)
+                    row['slot_index'] = s_idx
+                    wait_s = 0.0
+                    will_retry = row['status'] == 'rate_limited' and attempts < args.retry_rate_limit
+                    if will_retry:
+                        wait_s = float(max(
+                            args.rate_limit_wait,
+                            (row.get('metrics') or {}).get('retry_after_seconds') or 0,
+                        ))
+                    rec = ledger.record(
+                        slot_index=s_idx,
+                        task=task['id'],
+                        arm=arm,
+                        repetition=repetition,
+                        attempt=attempt_num,
+                        status=row['status'],
+                        wall_seconds=row.get('wall_seconds') or row.get('pi_seconds'),
+                        retry_wait_seconds=wait_s,
+                        provider_signal=(row.get('metrics') or {}).get('provider_signal'),
+                        retry_after_seconds=(row.get('metrics') or {}).get('retry_after_seconds'),
+                    )
+                    slot_attempts.append(rec)
+                    if will_retry:
                         attempts += 1
-                        wait_s = max(args.rate_limit_wait,
-                                     (row.get('metrics') or {}).get('retry_after_seconds') or 0)
                         print(f'{task["id"]} rep={repetition} {arm}: rate_limited (retry {attempts}/{args.retry_rate_limit} after {wait_s}s)', flush=True)
                         time.sleep(wait_s)
                         continue
                     if attempts:
                         row['rate_limit_retries'] = attempts
+                    row.update(telemetry.summarize_attempts(slot_attempts))
                     break
                 emit(row)
                 print(f'{task["id"]} rep={repetition} {arm}: {row["status"]}', flush=True)
-                if row['status'] not in ('pass', 'grade_failed', 'scope_violation', 'submitted'):
+                if row['status'] not in ('pass', 'grade_failed', 'scope_violation', 'submitted', 'timeout'):
                     return 2  # Don't spend further requests after a runtime/provider failure.
     return 0
 

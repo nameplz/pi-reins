@@ -1,24 +1,39 @@
-"""Public-only execution for external benchmark tasks; no hidden data enters Pi's runner."""
+"""Public-only execution for external benchmark tasks; no hidden data enters Pi's runner (v3)."""
+from __future__ import annotations
+
 import errno
 import hashlib
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
+import sys
 import tarfile
 import tempfile
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import telemetry
 
 MAX_BYTES = 80 * 1024 * 1024
 MAX_MEMBERS = 30000
 
 
 class PackError(ValueError):
-    """Structured packaging failure with stage, exception/errno, and workspace/disk counters."""
+    """Structured packaging failure with stage, reason, exception/errno, and workspace/disk counters."""
     def __init__(self, message, diagnostics):
         super().__init__(message)
         self.diagnostics = diagnostics
+
+
+class PackExistsError(PackError, FileExistsError):
+    """Unified PackError subclass for existing destination tarballs (preserves diagnostics & FileExistsError)."""
+    def __init__(self, message, diagnostics):
+        ValueError.__init__(self, message)
+        self.diagnostics = diagnostics
+        self.errno = errno.EEXIST
 
 
 def _disk_counters(directory):
@@ -27,6 +42,8 @@ def _disk_counters(directory):
         return usage.free, usage.total
     except OSError:
         return None, None
+
+
 BEHAVIOR_PROBE = Path(__file__).resolve().parent / 'candidates/behavior-probe.ts'
 DIFF_REVIEWER = Path(__file__).resolve().parent / 'candidates/diff-reviewer.ts'
 REVIEW_KIND = 'reins-diff-reviewer'
@@ -67,9 +84,17 @@ def merge_review_usage(metrics, raw, token_fields):
     if attempts and (type(component['totalTokens']) is not int or component['totalTokens'] <= 0):
         component = dict.fromkeys(token_fields)
     metrics['diff_reviewer_reported_tokens'] = component
+    if isinstance(metrics.get('usage_components'), dict):
+        metrics['usage_components']['reviewer'] = component
     main = metrics['assistant_reported_tokens']
-    metrics['assistant_reported_tokens'] = {key: main[key] + component[key] if type(main.get(key)) is int
-                                           and type(component[key]) is int and component[key] >= 0 else None for key in token_fields}
+    merged = {
+        key: main[key] + component[key]
+        if telemetry.is_nonneg_int(main.get(key)) and telemetry.is_nonneg_int(component.get(key))
+        else None
+        for key in token_fields
+    }
+    metrics['assistant_reported_tokens'] = merged
+    metrics['cache_hit_ratio'] = telemetry.compute_cache_hit_ratio(merged)
 
 
 def validate_pair_plan(tasks, evidence, model, thinking, seconds):
@@ -111,8 +136,13 @@ def validate_public(tasks):
     if not isinstance(tasks, list):
         raise ValueError('expected a list of public tasks')
     seen = set()
+    allowed_optional = {
+        'fixture_version', 'difficulty_band', 'evaluation_role',
+        'capabilities', 'primary_endpoint', 'scope_policy',
+    }
+    required = {'id', 'split', 'archive', 'archive_sha256', 'prompt', 'source_commit'}
     for task in tasks:
-        if not isinstance(task, dict) or set(task) != {'id', 'split', 'archive', 'archive_sha256', 'prompt', 'source_commit'}:
+        if not isinstance(task, dict) or not required <= set(task) or not (set(task) - required) <= allowed_optional:
             raise ValueError('external tasks must contain only public fixture fields')
         ident = task['id']
         if not isinstance(ident, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}', ident) or ident in seen:
@@ -151,71 +181,115 @@ def unpack(archive, work, *, allow_git=False):
 
 
 def pack(work, archive, *, allow_git=False):
+    """Pack workspace into tar via .part temp file, verify size & SHA-256, and atomically publish without clobber."""
+    work = Path(work)
+    archive = Path(archive)
     stage = 'scan'
     size = 0
     file_count = 0
+    dir_count = 0
+    archive_bytes_written = 0
+    free_before, total_bytes = _disk_counters(archive.parent)
+    part_path = archive.parent / f'.{archive.name}.{os.getpid()}.part'
     try:
-        paths = sorted(work.rglob('*'))
-        file_count = len(paths)
-        if file_count > MAX_MEMBERS:
+        if archive.exists() or archive.is_symlink():
+            stage = 'check_exists'
+            raise FileExistsError(errno.EEXIST, 'submission archive already exists', str(archive))
+
+        included = []
+        for path in sorted(work.rglob('*')):
+            rel = path.relative_to(work)
+            if not allow_git and '.git' in rel.parts:
+                continue
+            info = path.lstat()
+            if stat.S_ISDIR(info.st_mode):
+                dir_count += 1
+            elif stat.S_ISREG(info.st_mode):
+                file_count += 1
+            else:
+                raise ValueError('invalid submission entry')
+            included.append((path, rel, info))
+
+        if (file_count + dir_count) > MAX_MEMBERS:
             raise ValueError('too many submission files')
+
         stage = 'open'
-        destination = archive.open('xb')
+        destination = part_path.open('xb')
         try:
             stage = 'write'
             with destination, tarfile.open(fileobj=destination, mode='w:') as bundle:
-                for path in paths:
-                    rel = path.relative_to(work)
-                    if not allow_git and '.git' in rel.parts:
-                        continue
-                    info = path.lstat()
-                    if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
-                        raise ValueError('invalid submission entry')
-                    size += info.st_size
-                    if size > MAX_BYTES:
-                        raise ValueError('submission exceeds size limit')
-                    item = tarfile.TarInfo(rel.as_posix())
+                for path, rel, info in included:
                     if stat.S_ISDIR(info.st_mode):
+                        item = tarfile.TarInfo(rel.as_posix())
                         item.type = tarfile.DIRTYPE
                         item.mode = 0o755
                         bundle.addfile(item)
                     else:
+                        size += info.st_size
+                        if size > MAX_BYTES:
+                            raise ValueError('submission exceeds size limit')
+                        item = tarfile.TarInfo(rel.as_posix())
                         item.size = info.st_size
                         item.mode = 0o755 if info.st_mode & 0o111 else 0o644
                         with path.open('rb') as src:
                             bundle.addfile(item, src)
             stage = 'verify_size'
-            if archive.stat().st_size > MAX_BYTES:
+            archive_bytes_written = part_path.stat().st_size
+            if archive_bytes_written > MAX_BYTES:
                 raise ValueError('submission tar exceeds size limit')
             stage = 'digest'
-            return sha256(archive)
+            digest = sha256(part_path)
+            stage = 'publish'
+            os.link(part_path, archive)
+            part_path.unlink(missing_ok=True)
+            return digest
         except BaseException:
-            archive.unlink(missing_ok=True)
+            part_path.unlink(missing_ok=True)
             raise
     except (OSError, ValueError, tarfile.TarError) as exc:
-        free_bytes, total_bytes = _disk_counters(archive.parent)
+        free_after, _ = _disk_counters(archive.parent)
+        reason = 'exists' if isinstance(exc, FileExistsError) else (
+            'enospc' if getattr(exc, 'errno', None) == errno.ENOSPC else type(exc).__name__.lower()
+        )
         diagnostics = {
             'pack_stage': stage,
+            'reason': reason,
             'exception_type': type(exc).__name__,
             'errno': getattr(exc, 'errno', None),
             'workspace_file_count': file_count,
+            'workspace_dir_count': dir_count,
             'workspace_bytes': size,
-            'dest_free_bytes': free_bytes,
+            'archive_bytes_written': archive_bytes_written,
+            'dest_free_bytes': free_after,
+            'dest_free_bytes_before': free_before,
+            'dest_free_bytes_after': free_after,
             'dest_total_bytes': total_bytes,
         }
         if isinstance(exc, FileExistsError):
-            exc.diagnostics = diagnostics
-            raise
+            raise PackExistsError(f'pack failed at {stage}: archive exists', diagnostics) from exc
         raise PackError(f'pack failed at {stage}: {type(exc).__name__}', diagnostics) from exc
 
 
 def run_submission(pi, agent, model, thinking, seconds, task, arm, repetition, scratch, env,
                    archive_root, submission_dir, suite, runtime, *, session_candidate=None,
-                   codex_bin=None, codex_env=None):
+                   codex_bin=None, codex_env=None, slot_index=None):
     import codex_adapter
     start = time.monotonic()
-    row = {'task': task['id'], 'track': suite, 'arm': arm, 'repetition': repetition,
-           'status': 'fixture_invalid', 'failure_category': 'fixture_invalid', 'pi_exit_code': None, 'metrics': None}
+    setup_seconds = None
+    agent_wall_seconds = None
+    pack_seconds = None
+    row = {
+        'slot_index': slot_index,
+        'task': task['id'],
+        'track': suite,
+        'arm': arm,
+        'repetition': repetition,
+        'status': 'fixture_invalid',
+        'execution_status': 'fixture_invalid',
+        'failure_category': 'fixture_invalid',
+        'pi_exit_code': None,
+        'metrics': None,
+    }
     try:
         with tempfile.TemporaryDirectory(dir=scratch) as folder:
             root = Path(folder)
@@ -227,8 +301,12 @@ def run_submission(pi, agent, model, thinking, seconds, task, arm, repetition, s
             if archive.is_symlink() or archive.stat().st_size > MAX_BYTES or sha256(archive) != task['archive_sha256']:
                 return row
             allow_git = suite == 'tbench'
+            t_setup0 = time.monotonic()
             unpack(archive, work, allow_git=allow_git)
-            row['status'] = row['failure_category'] = 'codex_failed' if arm == 'codex' else 'pi_failed'
+            setup_seconds = time.monotonic() - t_setup0
+            row['status'] = row['execution_status'] = row['failure_category'] = (
+                'codex_failed' if arm == 'codex' else 'pi_failed'
+            )
             if arm == 'codex':
                 _, _, model_id = model.partition('/')
                 argv = codex_adapter.build_codex_argv(codex_bin, model_id, thinking, task['prompt'], ephemeral=True)
@@ -247,36 +325,65 @@ def run_submission(pi, agent, model, thinking, seconds, task, arm, repetition, s
                 argv = [pi, '--agent-dir', str(agent), *flags, '--no-approve', '--mode', 'json',
                         '--tools', 'read,bash,edit,write', '--model', model, '--thinking', thinking, '--', task['prompt']]
                 run_env = env
-            status, code, stream, timestamps = runtime.command_timed(argv, work, run_env, seconds)
-            row['pi_exit_code'] = code
-            if status != 'exited':
-                row['status'] = row['failure_category'] = status
+
+            capture = runtime.command_capture(argv, work, run_env, seconds)
+            agent_wall_seconds = capture.wall_seconds
+            row['pi_exit_code'] = capture.exit_code
+            row['capture'] = capture.capture_summary()
+
+            # Parse partial or complete telemetry even on timeout/output_limit (P0-3)
+            stream = capture.raw_bytes
+            timestamps = capture.line_timestamps
+            if stream:
+                try:
+                    row['metrics'] = (
+                        codex_adapter.summarize_codex(stream, line_timestamps=timestamps, allow_partial=(capture.outcome != 'exited'))
+                        if arm == 'codex'
+                        else runtime.summarize(stream, line_timestamps=timestamps, allow_partial=(capture.outcome != 'exited'))
+                    )
+                except (ValueError, AttributeError, TypeError):
+                    if capture.outcome == 'exited':
+                        row['status'] = row['execution_status'] = row['failure_category'] = 'invalid_jsonl'
+                        return row
+
+            if capture.outcome != 'exited':
+                row['status'] = row['execution_status'] = row['failure_category'] = capture.outcome
                 return row
-            row['metrics'] = (codex_adapter.summarize_codex(stream, line_timestamps=timestamps)
-                              if arm == 'codex' else runtime.summarize(stream, line_timestamps=timestamps))
+            if row['metrics'] is None:
+                row['status'] = row['execution_status'] = row['failure_category'] = 'invalid_jsonl'
+                return row
             if row['metrics'].get('rate_limited'):
-                row['status'] = row['failure_category'] = 'rate_limited'
+                row['status'] = row['execution_status'] = row['failure_category'] = 'rate_limited'
                 return row
-            if code or not row['metrics']['complete']:
+            if capture.exit_code or not row['metrics']['complete']:
                 return row
             if arm != 'codex' and session_candidate == 'diff_reviewer':
                 merge_review_usage(row['metrics'], session.read_bytes(), runtime.TOKEN_FIELDS)
             elif arm != 'codex' and session_candidate == 'contract_check':
                 entries = [json.loads(line) for line in session.read_bytes().split(b'\n') if line]
                 row['metrics']['contract_check_attempts'] = intervention_attempts(entries, CONTRACT_KIND)
-            row['status'] = row['failure_category'] = 'submission_invalid'
+
+            row['status'] = row['execution_status'] = row['failure_category'] = 'submission_invalid'
             filename = f'{task["id"]}-{repetition}-{arm}.tar'
             dest_tar = submission_dir / filename
+            t_pack0 = time.monotonic()
             digest = pack(work, dest_tar, allow_git=allow_git)
+            pack_seconds = time.monotonic() - t_pack0
             if not dest_tar.is_file() or sha256(dest_tar) != digest:
                 dest_tar.unlink(missing_ok=True)
                 return row
-            row.update(status='submitted', failure_category=None, submission=filename, submission_sha256=digest)
+            row.update(
+                status='submitted',
+                execution_status='submitted',
+                failure_category=None,
+                submission=filename,
+                submission_sha256=digest,
+            )
             return row
     except PackError as err:
         row['pack_diagnostics'] = err.diagnostics
         if err.diagnostics.get('errno') == errno.ENOSPC:
-            row['status'] = row['failure_category'] = 'pack_enospc'
+            row['status'] = row['execution_status'] = row['failure_category'] = 'pack_enospc'
         return row
     except (OSError, ValueError, TypeError, tarfile.TarError):
         return row
@@ -287,3 +394,12 @@ def run_submission(pi, agent, model, thinking, seconds, task, arm, repetition, s
         metrics = row.get('metrics') or {}
         row['active_seconds'] = metrics.get('active_seconds')
         row['backoff_seconds'] = metrics.get('backoff_seconds')
+        row['usage_status'] = metrics.get('usage_status', 'missing' if row.get('metrics') is None else 'complete')
+        row['timing'] = telemetry.build_timing_dict(
+            setup_seconds=setup_seconds,
+            agent_wall_seconds=agent_wall_seconds,
+            active_seconds=metrics.get('active_seconds'),
+            observed_backoff_seconds=metrics.get('backoff_seconds'),
+            pack_seconds=pack_seconds,
+            end_to_end_seconds=elapsed,
+        )

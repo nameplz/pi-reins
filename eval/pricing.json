@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "currency": "USD",
+  "unit": "per_1m_tokens",
+  "models": {
+    "gpt-6.2-sol": {
+      "input": "2.00",
+      "cache_read": "0.10",
+      "cache_write": "0.00",
+      "output": "10.00",
+      "tier": "standard",
+      "source": "openai-standard-pricing"
+    },
+    "openai-codex/gpt-6.2-sol": {
+      "input": "2.00",
+      "cache_read": "0.10",
+      "cache_write": "0.00",
+      "output": "10.00",
+      "tier": "standard",
+      "source": "openai-standard-pricing"
+    },
+    "openai/gpt-6.2-sol": {
+      "input": "2.00",
+      "cache_read": "0.10",
+      "cache_write": "0.00",
+      "output": "10.00",
+      "tier": "standard",
+      "source": "openai-standard-pricing"
+    }
+  }
+}

@@ -63,12 +63,16 @@ def prepare_swe(args, task, archive, rows):
     def patch_paths(patch):
         return [line.split(' b/')[-1] for line in patch.splitlines() if line.startswith('diff --git ')]
 
+    from swebench_contracts import integrity_paths_for
+    integrity_paths = list(integrity_paths_for(ident))
     pc_patch, pc_tests = contract_patch(ident)
     out = {'test_patch': row['test_patch'], 'reference_patch': row['patch'],
            'pass_to_pass': regression, 'fail_to_pass': row['FAIL_TO_PASS'],
            'gold_files': patch_paths(row['patch']),
            'immutable_paths': patch_paths(row['test_patch']) + ['pytest.ini', 'pyproject.toml', 'setup.cfg', 'tox.ini'],
-           'protected_roots': ['testing/', 'tests/', 'xarray/tests/']}
+           'protected_roots': ['testing/', 'tests/', 'xarray/tests/'],
+           'restore_paths': integrity_paths,
+           'integrity_critical_paths': integrity_paths}
     if pc_patch and pc_tests:
         out['public_contract_patch'] = pc_patch
         out['public_contract_tests'] = pc_tests

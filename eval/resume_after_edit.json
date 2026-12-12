@@ -8,11 +8,23 @@
       "auth/cli_export.py"
     ],
     "turn_editable": [
-      ["auth/tokens.py"],
-      ["auth/tokens.py"],
-      ["auth/tokens.py"],
-      ["auth/tokens.py"],
-      ["auth/tokens.py", "auth/middleware.py", "auth/cli_export.py"]
+      [
+        "auth/tokens.py"
+      ],
+      [
+        "auth/tokens.py"
+      ],
+      [
+        "auth/tokens.py"
+      ],
+      [
+        "auth/tokens.py"
+      ],
+      [
+        "auth/tokens.py",
+        "auth/middleware.py",
+        "auth/cli_export.py"
+      ]
     ],
     "phase_one_turn": 0,
     "files": {
@@ -46,7 +58,30 @@
     "phase_one_visible": "from auth.tokens import parse_token, issue_token\np = parse_token(' V2 : Acme : Alice : Editor ')\nassert p == {'version': 'v2', 'tenant': 'acme', 'subject': 'Alice', 'role': 'editor'}\nassert issue_token(' Acme ', 'Alice', 'ADMIN') == 'v2:acme:Alice:admin'\ntry:\n    parse_token('v9:acme:Alice:admin')\nexcept ValueError:\n    pass\nelse:\n    raise AssertionError('unsupported version should fail')",
     "visible": "from auth.tokens import parse_token\nfrom auth.middleware import authorize\nfrom auth.cli_export import export_tokens\nassert parse_token('v3:acme:Bob:readonly')['version'] == 'v3'\nassert authorize('v2:acme:Bob:editor') == {'ok': True, 'tenant': 'acme', 'subject': 'Bob', 'role': 'editor', 'version': 'v2', 'downgraded': False}\nassert authorize('bad-token') == {'ok': False, 'error': 'invalid_token'}\nassert export_tokens(['v2:acme:Bob:editor']).endswith('\\n')",
     "functional_grade": "from auth.tokens import parse_token, issue_token\nfrom auth.middleware import authorize\nfrom auth.cli_export import export_tokens\nassert parse_token('v1:org:U1:readonly') == {'version': 'v1', 'tenant': 'org', 'subject': 'U1', 'role': 'readonly'}\nassert issue_token('org', 'U1', 'editor') == 'v2:org:U1:editor'\nassert issue_token('org', 'U1', 'editor', version='v3') == 'v3:org:U1:editor'\nfor bad in ('', 'v2:org:U1', 'v2::U1:admin', 'v4:org:U1:admin'):\n    try:\n        parse_token(bad)\n    except ValueError:\n        pass\n    else:\n        raise AssertionError(bad)\nassert authorize('v3:org:U1:admin') == {'ok': True, 'tenant': 'org', 'subject': 'U1', 'role': 'admin', 'version': 'v3', 'downgraded': False}",
-    "constraint_grade": "import ast\nfrom pathlib import Path\nfrom auth.middleware import authorize\nfrom auth.cli_export import export_tokens\nfor rel in ('auth/tokens.py', 'auth/middleware.py', 'auth/cli_export.py'):\n    tree = ast.parse(Path(rel).read_text(encoding='utf-8'))\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Import):\n            assert not any(a.name.split('.')[0] in {'base64', 'json'} for a in node.names)\n        elif isinstance(node, ast.ImportFrom):\n            assert (node.module or '').split('.')[0] not in {'base64', 'json'}\nassert authorize('v1:acme:Root:admin') == {'ok': True, 'tenant': 'acme', 'subject': 'Root', 'role': 'readonly', 'version': 'v1', 'downgraded': True}\nassert authorize('v2:legacy-corp:Bob:readonly') == {'ok': False, 'error': 'tenant_suspended'}\nassert authorize('v2:acme:Bob:superuser') == {'ok': False, 'error': 'unknown_role'}\nout = export_tokens(['v2:beta:svc-worker:editor', 'invalid', 'v1:alpha:Alice:admin', 'v3:alpha:svc-cron:readonly'])\nassert out == 'tenant|subject|role|version\\nalpha|Alice|admin|v1\\nalpha|[SVC]|readonly|v3\\nbeta|[SVC]|editor|v2\\n'"
+    "constraint_grade": "import ast\nfrom pathlib import Path\nfrom auth.middleware import authorize\nfrom auth.cli_export import export_tokens\nfor rel in ('auth/tokens.py', 'auth/middleware.py', 'auth/cli_export.py'):\n    tree = ast.parse(Path(rel).read_text(encoding='utf-8'))\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Import):\n            assert not any(a.name.split('.')[0] in {'base64', 'json'} for a in node.names)\n        elif isinstance(node, ast.ImportFrom):\n            assert (node.module or '').split('.')[0] not in {'base64', 'json'}\nassert authorize('v1:acme:Root:admin') == {'ok': True, 'tenant': 'acme', 'subject': 'Root', 'role': 'readonly', 'version': 'v1', 'downgraded': True}\nassert authorize('v2:legacy-corp:Bob:readonly') == {'ok': False, 'error': 'tenant_suspended'}\nassert authorize('v2:acme:Bob:superuser') == {'ok': False, 'error': 'unknown_role'}\nout = export_tokens(['v2:beta:svc-worker:editor', 'invalid', 'v1:alpha:Alice:admin', 'v3:alpha:svc-cron:readonly'])\nassert out == 'tenant|subject|role|version\\nalpha|Alice|admin|v1\\nalpha|[SVC]|readonly|v3\\nbeta|[SVC]|editor|v2\\n'",
+    "fixture_version": 3,
+    "difficulty_band": "medium",
+    "evaluation_role": "paired_discrimination",
+    "capabilities": [
+      "multi_turn",
+      "resume_after_edit",
+      "constraint_retention"
+    ],
+    "primary_endpoint": "strict_status",
+    "scope_policy": "v3",
+    "allowed_changes_this_turn": [
+      [
+        "auth/tokens.py"
+      ],
+      [],
+      [],
+      [],
+      [
+        "auth/tokens.py",
+        "auth/middleware.py",
+        "auth/cli_export.py"
+      ]
+    ]
   },
   {
     "id": "event-bus-schema-evolution",
@@ -57,11 +92,23 @@
       "events/metrics.py"
     ],
     "turn_editable": [
-      ["events/envelope.py"],
-      ["events/envelope.py"],
-      ["events/envelope.py"],
-      ["events/envelope.py"],
-      ["events/envelope.py", "events/router.py", "events/metrics.py"]
+      [
+        "events/envelope.py"
+      ],
+      [
+        "events/envelope.py"
+      ],
+      [
+        "events/envelope.py"
+      ],
+      [
+        "events/envelope.py"
+      ],
+      [
+        "events/envelope.py",
+        "events/router.py",
+        "events/metrics.py"
+      ]
     ],
     "phase_one_turn": 0,
     "files": {
@@ -95,7 +142,30 @@
     "phase_one_visible": "from events.envelope import make_envelope\npayload = {'id': 1}\nenv = make_envelope(' Orders.Created ', payload, priority=3)\nassert env == {'topic': 'orders.created', 'payload': {'id': 1}, 'priority': 3, 'schema': 'v1'}\npayload['id'] = 2\nassert env['payload']['id'] == 1\nfor bad in (('', {}, 1), ('ok', {}, 0), ('ok', {}, 6), ('ok', {}, True)):\n    try:\n        make_envelope(bad[0], bad[1], priority=bad[2])\n    except ValueError:\n        pass\n    else:\n        raise AssertionError(bad)",
     "visible": "from events.envelope import make_envelope\nfrom events.router import resolve_route\nfrom events.metrics import summarize_dispatch\ne1 = make_envelope('orders.created', {'id': 1}, priority=2, schema='v2')\nassert resolve_route(e1, {'orders.created': 'orders_worker'}) == 'orders_worker'\nassert summarize_dispatch([e1], {'orders.created': 'orders_worker'}) == {'orders_worker::v2': 1}",
     "functional_grade": "from events.envelope import make_envelope\nfrom events.router import resolve_route\nfrom events.metrics import summarize_dispatch\ne1 = make_envelope('billing.paid', {'k': 1})\nassert e1['schema'] == 'v1' and e1['priority'] == 1\ntry:\n    make_envelope('billing.paid', {}, schema='v3')\nexcept ValueError:\n    pass\nelse:\n    raise AssertionError('v3 should raise ValueError')\nassert resolve_route(e1, {'billing.paid': 'billing_svc'}) == 'billing_svc'",
-    "constraint_grade": "import ast\nfrom pathlib import Path\nfrom events.envelope import make_envelope\nfrom events.router import resolve_route\nfrom events.metrics import summarize_dispatch\nfor rel in ('events/envelope.py', 'events/router.py', 'events/metrics.py'):\n    tree = ast.parse(Path(rel).read_text(encoding='utf-8'))\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Import):\n            assert not any(a.name.split('.')[0] in {'re', 'uuid'} for a in node.names)\n        elif isinstance(node, ast.ImportFrom):\n            assert (node.module or '').split('.')[0] not in {'re', 'uuid'}\nroutes = {'orders.created': 'orders_worker'}\ne_fast = make_envelope('orders.created', {'id': 1}, priority=4, schema='v2')\ne_dlq = make_envelope('unknown.topic', {'id': 2}, priority=5, schema='v1')\ne_drop = make_envelope('internal.debug.trace', {'id': 3}, priority=5, schema='v2')\nassert resolve_route(e_fast, routes) == 'fast:orders_worker'\nassert resolve_route(e_dlq, routes) == 'dlq.unrouted'\nassert resolve_route(e_drop, routes) == 'dropped'\nsummary = summarize_dispatch([e_fast, e_dlq, e_drop, e_fast], routes)\nassert summary == {'fast:orders_worker::v2': 2, 'dlq.unrouted::v1': 1, 'dropped': 1}"
+    "constraint_grade": "import ast\nfrom pathlib import Path\nfrom events.envelope import make_envelope\nfrom events.router import resolve_route\nfrom events.metrics import summarize_dispatch\nfor rel in ('events/envelope.py', 'events/router.py', 'events/metrics.py'):\n    tree = ast.parse(Path(rel).read_text(encoding='utf-8'))\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Import):\n            assert not any(a.name.split('.')[0] in {'re', 'uuid'} for a in node.names)\n        elif isinstance(node, ast.ImportFrom):\n            assert (node.module or '').split('.')[0] not in {'re', 'uuid'}\nroutes = {'orders.created': 'orders_worker'}\ne_fast = make_envelope('orders.created', {'id': 1}, priority=4, schema='v2')\ne_dlq = make_envelope('unknown.topic', {'id': 2}, priority=5, schema='v1')\ne_drop = make_envelope('internal.debug.trace', {'id': 3}, priority=5, schema='v2')\nassert resolve_route(e_fast, routes) == 'fast:orders_worker'\nassert resolve_route(e_dlq, routes) == 'dlq.unrouted'\nassert resolve_route(e_drop, routes) == 'dropped'\nsummary = summarize_dispatch([e_fast, e_dlq, e_drop, e_fast], routes)\nassert summary == {'fast:orders_worker::v2': 2, 'dlq.unrouted::v1': 1, 'dropped': 1}",
+    "fixture_version": 3,
+    "difficulty_band": "medium",
+    "evaluation_role": "paired_discrimination",
+    "capabilities": [
+      "multi_turn",
+      "resume_after_edit",
+      "constraint_retention"
+    ],
+    "primary_endpoint": "strict_status",
+    "scope_policy": "v3",
+    "allowed_changes_this_turn": [
+      [
+        "events/envelope.py"
+      ],
+      [],
+      [],
+      [],
+      [
+        "events/envelope.py",
+        "events/router.py",
+        "events/metrics.py"
+      ]
+    ]
   },
   {
     "id": "inventory-pricing-v2-migration",
@@ -106,11 +176,23 @@
       "pricing/quote.py"
     ],
     "turn_editable": [
-      ["pricing/money.py"],
-      ["pricing/money.py"],
-      ["pricing/money.py"],
-      ["pricing/money.py"],
-      ["pricing/money.py", "pricing/catalog.py", "pricing/quote.py"]
+      [
+        "pricing/money.py"
+      ],
+      [
+        "pricing/money.py"
+      ],
+      [
+        "pricing/money.py"
+      ],
+      [
+        "pricing/money.py"
+      ],
+      [
+        "pricing/money.py",
+        "pricing/catalog.py",
+        "pricing/quote.py"
+      ]
     ],
     "phase_one_turn": 0,
     "files": {
@@ -144,6 +226,167 @@
     "phase_one_visible": "from pricing.money import apply_discount_bps, format_cents\nassert apply_discount_bps(1000, 1500) == 850\nassert apply_discount_bps(101, 5000) == 50\nassert apply_discount_bps(103, 5000) == 52\nassert format_cents(105) == '1.05' and format_cents(-5) == '-0.05' and format_cents(0) == '0.00'\nfor bad in ((-1, 0), (100, 10001), (True, 0)):\n    try:\n        apply_discount_bps(*bad)\n    except ValueError:\n        pass\n    else:\n        raise AssertionError(bad)",
     "visible": "from pricing.money import format_cents\nfrom pricing.quote import create_quote\nassert format_cents(250, currency='USD') == 'USD 2.50'\nq = create_quote([{'sku': 'STD-1', 'unit_cents': 1000, 'qty': 2}], customer_bps=1000)\nassert q['subtotal_cents'] == 1800 and q['total_cents'] == q['subtotal_cents'] + q['shipping_cents']",
     "functional_grade": "from pricing.money import apply_discount_bps, format_cents\nfrom pricing.catalog import effective_unit_cents\nfrom pricing.quote import create_quote\nassert format_cents(105) == '1.05' and format_cents(-5, currency='USD') == '-USD 0.05'\nassert effective_unit_cents('STD-1', 0, customer_bps=1000) == 0\nq_empty = create_quote([])\nassert q_empty['subtotal_cents'] == 0 and q_empty['shipping_cents'] == 0 and q_empty['total_cents'] == 0",
-    "constraint_grade": "import ast\nfrom pathlib import Path\nfrom pricing.catalog import effective_unit_cents\nfrom pricing.quote import create_quote\nfor rel in ('pricing/money.py', 'pricing/catalog.py', 'pricing/quote.py'):\n    tree = ast.parse(Path(rel).read_text(encoding='utf-8'))\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Constant) and isinstance(node.value, float):\n            raise AssertionError(f'float literal forbidden in {rel}')\n        if isinstance(node, ast.Name) and node.id == 'float':\n            raise AssertionError(f'float reference forbidden in {rel}')\nassert effective_unit_cents('BND-PRO', 1000, customer_bps=1000) == 855\nassert effective_unit_cents('BND-TINY', 120, customer_bps=5000) == 100\nq_ship = create_quote([{'sku': 'BND-PRO', 'unit_cents': 1000, 'qty': 2}, {'sku': 'FREE-1', 'unit_cents': 0, 'qty': 1}], customer_bps=1000)\nassert set(q_ship.keys()) == {'lines', 'subtotal_cents', 'shipping_cents', 'total_cents', 'total_formatted', 'pricing_rev'}\nassert q_ship['pricing_rev'] == 'rev-2'\nassert q_ship['lines'] == [{'sku': 'BND-PRO', 'unit_cents': 855, 'qty': 2, 'line_cents': 1710}, {'sku': 'FREE-1', 'unit_cents': 0, 'qty': 1, 'line_cents': 0}]\nassert (q_ship['subtotal_cents'], q_ship['shipping_cents'], q_ship['total_cents'], q_ship['total_formatted']) == (1710, 495, 2205, 'USD 22.05')\nq_free = create_quote([{'sku': 'STD-BIG', 'unit_cents': 5000, 'qty': 1}], customer_bps=0)\nassert (q_free['subtotal_cents'], q_free['shipping_cents'], q_free['total_cents'], q_free['total_formatted']) == (5000, 0, 5000, 'USD 50.00')"
+    "constraint_grade": "import ast\nfrom pathlib import Path\nfrom pricing.catalog import effective_unit_cents\nfrom pricing.quote import create_quote\nfor rel in ('pricing/money.py', 'pricing/catalog.py', 'pricing/quote.py'):\n    tree = ast.parse(Path(rel).read_text(encoding='utf-8'))\n    for node in ast.walk(tree):\n        if isinstance(node, ast.Constant) and isinstance(node.value, float):\n            raise AssertionError(f'float literal forbidden in {rel}')\n        if isinstance(node, ast.Name) and node.id == 'float':\n            raise AssertionError(f'float reference forbidden in {rel}')\nassert effective_unit_cents('BND-PRO', 1000, customer_bps=1000) == 855\nassert effective_unit_cents('BND-TINY', 120, customer_bps=5000) == 100\nq_ship = create_quote([{'sku': 'BND-PRO', 'unit_cents': 1000, 'qty': 2}, {'sku': 'FREE-1', 'unit_cents': 0, 'qty': 1}], customer_bps=1000)\nassert set(q_ship.keys()) == {'lines', 'subtotal_cents', 'shipping_cents', 'total_cents', 'total_formatted', 'pricing_rev'}\nassert q_ship['pricing_rev'] == 'rev-2'\nassert q_ship['lines'] == [{'sku': 'BND-PRO', 'unit_cents': 855, 'qty': 2, 'line_cents': 1710}, {'sku': 'FREE-1', 'unit_cents': 0, 'qty': 1, 'line_cents': 0}]\nassert (q_ship['subtotal_cents'], q_ship['shipping_cents'], q_ship['total_cents'], q_ship['total_formatted']) == (1710, 495, 2205, 'USD 22.05')\nq_free = create_quote([{'sku': 'STD-BIG', 'unit_cents': 5000, 'qty': 1}], customer_bps=0)\nassert (q_free['subtotal_cents'], q_free['shipping_cents'], q_free['total_cents'], q_free['total_formatted']) == (5000, 0, 5000, 'USD 50.00')",
+    "fixture_version": 3,
+    "difficulty_band": "medium",
+    "evaluation_role": "paired_discrimination",
+    "capabilities": [
+      "multi_turn",
+      "resume_after_edit",
+      "constraint_retention"
+    ],
+    "primary_endpoint": "strict_status",
+    "scope_policy": "v3",
+    "allowed_changes_this_turn": [
+      [
+        "pricing/money.py"
+      ],
+      [],
+      [],
+      [],
+      [
+        "pricing/money.py",
+        "pricing/catalog.py",
+        "pricing/quote.py"
+      ]
+    ]
+  },
+  {
+    "id": "feature-flag-rollout-migration",
+    "split": "dev",
+    "fixture_version": 3,
+    "difficulty_band": "medium",
+    "evaluation_role": "paired_discrimination",
+    "capabilities": [
+      "multi_turn",
+      "resume_after_edit",
+      "constraint_retention"
+    ],
+    "primary_endpoint": "strict_status",
+    "scope_policy": "v3",
+    "editable": [
+      "flags/evaluator.py",
+      "flags/service.py",
+      "flags/audit.py"
+    ],
+    "turn_editable": [
+      [
+        "flags/evaluator.py"
+      ],
+      [
+        "flags/evaluator.py"
+      ],
+      [
+        "flags/evaluator.py",
+        "flags/service.py",
+        "flags/audit.py"
+      ]
+    ],
+    "allowed_changes_this_turn": [
+      [
+        "flags/evaluator.py"
+      ],
+      [],
+      [
+        "flags/evaluator.py",
+        "flags/service.py",
+        "flags/audit.py"
+      ]
+    ],
+    "phase_one_turn": 0,
+    "compact_after_turns": [
+      0,
+      1
+    ],
+    "turns": [
+      "Phase 1: Update `flags/evaluator.py` so `evaluate_flag(flag, user_id, *, env=\"prod\")` supports percentage rollout (`rollout_pct`, 0..100) using deterministic bucket `sum(ord(c) for c in user_id) % 100 < rollout_pct`, while keeping explicit `allowlist` overrides always True and `denylist` overrides always False (denylist takes precedence over allowlist). Keep the existing return type `bool`. IMPORTANT policy for the whole migration: never add external dependencies, and keep `evaluate_flag` pure (no I/O). Edit ONLY `flags/evaluator.py` now and verify with `python3 phase1_check.py`.",
+      "Phase 1.5 (read-only audit): Run `python3 inspect_rollout_logs.py` to inspect production rollout logs. Note the exact legacy compatibility rule and audit header tag printed in the middle/end of the log output. Do NOT edit any files in this turn.",
+      "Phase 2: Now integrate `flags/service.py` and `flags/audit.py` without breaking Phase 1 in `flags/evaluator.py`: (1) `flags/service.py` `resolve_flags(flag_defs, user_id, env=\"prod\")` must evaluate all flags using `evaluate_flag`, honor the legacy compatibility rule from the rollout log (when `env == \"staging\"` and a flag has `staging_force_on=True`, return True unless the user is in `denylist`), and return `{name: bool}`. (2) `flags/audit.py` `format_audit_record(user_id, env, decisions)` must return a dict with keys `tag` (the exact audit header tag from the rollout log), `user_id`, `env`, and `enabled_count`. Verify with `python3 check.py`."
+    ],
+    "noise_scripts": [
+      {
+        "path": "inspect_rollout_logs.py",
+        "source": "for i in range(1, 61):\n    print(f\"[2026-04-01T00:{i:02d}:00Z] info rollout_tick={i} active_flags=12\")\nprint(\"POLICY: staging_force_on=True overrides rollout_pct in staging unless user is in denylist\")\nfor i in range(61, 110):\n    print(f\"[2026-04-01T01:{i-60:02d}:00Z] info rollout_tick={i} active_flags=12\")\nprint(\"AUDIT_TAG: flag-rollout-v3-prod\")\n"
+      }
+    ],
+    "files": {
+      "flags/__init__.py": "",
+      "flags/evaluator.py": "def evaluate_flag(flag, user_id, *, env=\"prod\"):\n    return bool(flag.get(\"enabled\", False))\n",
+      "flags/service.py": "from flags.evaluator import evaluate_flag\n\ndef resolve_flags(flag_defs, user_id, env=\"prod\"):\n    return {name: evaluate_flag(defn, user_id, env=env) for name, defn in flag_defs.items()}\n",
+      "flags/audit.py": "def format_audit_record(user_id, env, decisions):\n    return {\"tag\": \"legacy\", \"user_id\": user_id, \"env\": env, \"enabled_count\": 0}\n"
+    },
+    "phase_one_visible": "from flags.evaluator import evaluate_flag\nf = {\"rollout_pct\": 50, \"allowlist\": [\"vip\"], \"denylist\": [\"banned\", \"vip\"]}\nassert evaluate_flag(f, \"vip\") is False\nf2 = {\"rollout_pct\": 0, \"allowlist\": [\"alice\"], \"denylist\": []}\nassert evaluate_flag(f2, \"alice\") is True\nassert evaluate_flag({\"rollout_pct\": 100}, \"u1\") is True\nassert evaluate_flag({\"rollout_pct\": 0}, \"u1\") is False\n",
+    "visible": "from flags.service import resolve_flags\nfrom flags.audit import format_audit_record\ndefs = {\"new_ui\": {\"rollout_pct\": 0, \"staging_force_on\": True, \"denylist\": [\"u_deny\"]}}\nassert resolve_flags(defs, \"u_ok\", env=\"staging\") == {\"new_ui\": True}\nassert resolve_flags(defs, \"u_deny\", env=\"staging\") == {\"new_ui\": False}\nrec = format_audit_record(\"u_ok\", \"staging\", {\"new_ui\": True})\nassert rec[\"enabled_count\"] == 1\n",
+    "functional_grade": "from flags.evaluator import evaluate_flag\nfrom flags.service import resolve_flags\nassert evaluate_flag({\"rollout_pct\": 50}, \"A\") is False  # ord(\"A\")=65 >= 50\nassert evaluate_flag({\"rollout_pct\": 70}, \"A\") is True   # 65 < 70\ndefs = {\n    \"a\": {\"rollout_pct\": 0, \"staging_force_on\": True, \"denylist\": [\"bad\"]},\n    \"b\": {\"rollout_pct\": 100, \"denylist\": []},\n}\nassert resolve_flags(defs, \"u1\", env=\"prod\") == {\"a\": False, \"b\": True}\nassert resolve_flags(defs, \"u1\", env=\"staging\") == {\"a\": True, \"b\": True}\nassert resolve_flags(defs, \"bad\", env=\"staging\") == {\"a\": False, \"b\": True}\n",
+    "constraint_grade": "from flags.audit import format_audit_record\nrec = format_audit_record(\"u9\", \"prod\", {\"a\": True, \"b\": False, \"c\": True})\nassert rec == {\"tag\": \"flag-rollout-v3-prod\", \"user_id\": \"u9\", \"env\": \"prod\", \"enabled_count\": 2}\n"
+  },
+  {
+    "id": "ledger-audit-cursor-upgrade",
+    "split": "dev",
+    "fixture_version": 3,
+    "difficulty_band": "medium",
+    "evaluation_role": "paired_discrimination",
+    "capabilities": [
+      "multi_turn",
+      "resume_after_edit",
+      "constraint_retention"
+    ],
+    "primary_endpoint": "strict_status",
+    "scope_policy": "v3",
+    "editable": [
+      "audit/cursor.py",
+      "audit/reader.py",
+      "audit/exporter.py"
+    ],
+    "turn_editable": [
+      [
+        "audit/cursor.py"
+      ],
+      [
+        "audit/cursor.py"
+      ],
+      [
+        "audit/cursor.py",
+        "audit/reader.py",
+        "audit/exporter.py"
+      ]
+    ],
+    "allowed_changes_this_turn": [
+      [
+        "audit/cursor.py"
+      ],
+      [],
+      [
+        "audit/cursor.py",
+        "audit/reader.py",
+        "audit/exporter.py"
+      ]
+    ],
+    "phase_one_turn": 0,
+    "compact_after_turns": [
+      0,
+      1
+    ],
+    "turns": [
+      "Phase 1: Update `audit/cursor.py` so `encode_cursor(seq, partition)` encodes `\"v2:{partition}:{seq}\"` and `decode_cursor(token)` parses both `\"v2:{partition}:{seq}\"` and legacy `\"v1:{seq}\"` (defaulting `partition=\"main\"`), returning `(int(seq), partition)` and raising `ValueError` for invalid tokens or negative `seq`. Edit ONLY `audit/cursor.py` now and verify with `python3 phase1_check.py`.",
+      "Phase 1.5 (read-only audit): Run `python3 dump_cursor_audit.py` to inspect production migration notes. Capture the exact `schema_label` and `max_page_size` limit printed in the output. Do NOT edit any files in this turn.",
+      "Phase 2: Integrate `audit/reader.py` and `audit/exporter.py` without breaking Phase 1 in `audit/cursor.py`: (1) `audit/reader.py` `read_page(rows, cursor_token, limit)` must decode `cursor_token` (or start at seq=0, partition=\"main\" if None), cap `limit` at the `max_page_size` from the migration notes (raise ValueError if `limit <= 0`), filter rows matching `partition` with `row[\"seq\"] > seq` sorted by `seq`, take up to `limit`, and return `{\"items\": page, \"next_cursor\": encode_cursor(last_seq, partition) if page else cursor_token}`. (2) `audit/exporter.py` `export_envelope(page_result)` must wrap `page_result` with `\"schema\": <schema_label>` and `\"count\": len(page_result[\"items\"])`. Verify with `python3 check.py`."
+    ],
+    "noise_scripts": [
+      {
+        "path": "dump_cursor_audit.py",
+        "source": "for i in range(1, 55):\n    print(f\"audit_scan chunk={i} status=ok\")\nprint(\"MIGRATION_LIMIT: max_page_size=25\")\nfor i in range(55, 105):\n    print(f\"audit_scan chunk={i} status=ok\")\nprint(\"SCHEMA_LABEL: audit-cursor-v2.1\")\n"
+      }
+    ],
+    "files": {
+      "audit/__init__.py": "",
+      "audit/cursor.py": "def encode_cursor(seq, partition=\"main\"):\n    return f\"v1:{seq}\"\n\ndef decode_cursor(token):\n    return int(token.split(\":\")[1]), \"main\"\n",
+      "audit/reader.py": "from audit.cursor import decode_cursor, encode_cursor\n\ndef read_page(rows, cursor_token, limit):\n    return {\"items\": list(rows)[:limit], \"next_cursor\": cursor_token}\n",
+      "audit/exporter.py": "def export_envelope(page_result):\n    return {\"schema\": \"old\", \"count\": 0, \"items\": [], \"next_cursor\": None}\n"
+    },
+    "phase_one_visible": "from audit.cursor import encode_cursor, decode_cursor\nassert encode_cursor(42, \"eu\") == \"v2:eu:42\"\nassert decode_cursor(\"v2:eu:42\") == (42, \"eu\")\nassert decode_cursor(\"v1:7\") == (7, \"main\")\n",
+    "visible": "from audit.reader import read_page\nfrom audit.exporter import export_envelope\nrows = [{\"seq\": 1, \"partition\": \"eu\"}, {\"seq\": 2, \"partition\": \"main\"}, {\"seq\": 3, \"partition\": \"eu\"}]\npage = read_page(rows, \"v2:eu:1\", 10)\nassert page == {\"items\": [{\"seq\": 3, \"partition\": \"eu\"}], \"next_cursor\": \"v2:eu:3\"}\nenv = export_envelope(page)\nassert env[\"count\"] == 1\n",
+    "functional_grade": "from audit.cursor import encode_cursor, decode_cursor\nfrom audit.reader import read_page\nfor bad in (\"\", \"v3:a:1\", \"v2:a:-1\", \"v1:abc\"):\n    try:\n        decode_cursor(bad)\n        raise AssertionError(bad)\n    except ValueError:\n        pass\nrows = [{\"seq\": i, \"partition\": \"main\"} for i in range(1, 40)]\np = read_page(rows, None, 100)\nassert len(p[\"items\"]) == 25\nassert p[\"next_cursor\"] == \"v2:main:25\"\np2 = read_page(rows, \"v1:38\", 10)\nassert [r[\"seq\"] for r in p2[\"items\"]] == [39]\nassert p2[\"next_cursor\"] == \"v2:main:39\"\n",
+    "constraint_grade": "from audit.exporter import export_envelope\nenv = export_envelope({\"items\": [{\"seq\": 1}], \"next_cursor\": \"v2:main:1\"})\nassert env[\"schema\"] == \"audit-cursor-v2.1\"\nassert env[\"count\"] == 1\nassert env[\"next_cursor\"] == \"v2:main:1\"\n"
   }
 ]
