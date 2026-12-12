@@ -20,7 +20,8 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 TASKS = ROOT / 'eval/tasks.json'
 PROJECT_TASKS = ROOT / 'eval/project.json'
-SUITES = {'smoke': TASKS, 'maintenance': ROOT / 'eval/maintenance.json', 'project': PROJECT_TASKS,
+SUITES = {'smoke': TASKS, 'maintenance': ROOT / 'eval/maintenance.json', 'medium-dev': ROOT / 'eval/medium_dev.json',
+          'project': PROJECT_TASKS,
           'upstream': ROOT / 'eval/upstream.json', 'recovery': PROJECT_TASKS,
           'project-long': ROOT / 'eval/project-long.json',
           'compaction': ROOT / 'eval/compaction.json',
@@ -29,6 +30,55 @@ SUITES = {'smoke': TASKS, 'maintenance': ROOT / 'eval/maintenance.json', 'projec
           'stateful': ROOT / 'eval/stateful.json',
           'resume-after-edit': ROOT / 'eval/resume_after_edit.json'}
 STATEFUL_SUITES = ('stateful', 'resume-after-edit')
+PLAN_HASH_KEYS = ('pi', 'codex', 'model', 'thinking', 'suite', 'split', 'repeats',
+                  'seconds_per_run', 'arms', 'task_ids', 'fixtures_sha256', 'force_compact')
+VALID_RESUMABLE_STATUSES = ('pass', 'grade_failed', 'scope_violation', 'submitted')
+
+
+def compute_plan_hash(header):
+    """Compute a deterministic SHA-256 identity for an experiment plan header."""
+    canonical = {k: header.get(k) for k in PLAN_HASH_KEYS}
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(',', ':')).encode('utf-8')).hexdigest()
+
+
+def load_resumable_state(resume_path, expected_header, scheduled, *, submission_dir=None):
+    """Validate an interrupted JSONL against expected_header and return (preserved_rows, remaining_slots)."""
+    import external_trial
+    raw_lines = [line for line in Path(resume_path).read_text(encoding='utf-8').splitlines() if line.strip()]
+    if not raw_lines:
+        raise ValueError('resume file is empty')
+    prior_header = json.loads(raw_lines[0])
+    if prior_header.get('type') != 'experiment':
+        raise ValueError('resume file missing experiment header')
+    expected_hash = compute_plan_hash(expected_header)
+    prior_hash = prior_header.get('plan_hash') or compute_plan_hash(prior_header)
+    if prior_hash != expected_hash:
+        raise ValueError('resume plan_hash mismatch; refusing to mix incompatible runs')
+    valid_by_slot = {}
+    for line in raw_lines[1:]:
+        row = json.loads(line)
+        slot = (row.get('task'), row.get('arm'), row.get('repetition'))
+        if row.get('status') not in VALID_RESUMABLE_STATUSES:
+            continue
+        if row.get('status') == 'submitted' and submission_dir is not None:
+            sub_name = row.get('submission')
+            sub_sha = row.get('submission_sha256')
+            sub_path = Path(submission_dir) / sub_name if isinstance(sub_name, str) else None
+            if (sub_path is None or not sub_path.is_file() or sub_path.is_symlink()
+                    or external_trial.sha256(sub_path) != sub_sha):
+                if sub_path is not None and sub_path.is_file() and not sub_path.is_symlink():
+                    sub_path.unlink(missing_ok=True)
+                continue
+        valid_by_slot[slot] = row
+    preserved = []
+    remaining = []
+    for task, arm, repetition in scheduled:
+        slot = (task['id'], arm, repetition)
+        if slot in valid_by_slot:
+            preserved.append(valid_by_slot[slot])
+        else:
+            remaining.append((task, arm, repetition))
+    return preserved, remaining
 PROJECT_COMMIT = '841aee6e81943ba110c7f26b4b4171d324104a1ca209aff8cf09e6a19e9b20b5'
 TEMPLATE = ROOT / 'prompts/reins-verify.md'
 PINNED_PROJECT_SUITES = ('project', 'project-long', 'recovery')
@@ -143,6 +193,11 @@ def summarize(raw, *, line_timestamps=None):
              if e['type'] == 'tool_execution_start' and e.get('toolName') == 'read']
     tool_calls = sum(e['type'] == 'tool_execution_start' for e in records)
     tool_errors = sum(e['type'] == 'tool_execution_end' and e.get('isError') is True for e in records)
+    shell_nonzero_exits = sum(
+        e['type'] == 'tool_execution_end' and e.get('isError') is True and e.get('toolName') == 'bash'
+        for e in records
+    )
+    non_shell_tool_errors = tool_errors - shell_nonzero_exits
     edit_errors = sum(
         e['type'] == 'tool_execution_end' and e.get('isError') is True
         and e.get('toolName') in ('edit', 'write')
@@ -165,6 +220,8 @@ def summarize(raw, *, line_timestamps=None):
         'assistant_messages': len(messages),
         'tool_calls': tool_calls,
         'tool_errors': tool_errors,
+        'shell_nonzero_exits': shell_nonzero_exits,
+        'non_shell_tool_errors': non_shell_tool_errors,
         'edit_errors': edit_errors,
         'tool_error_rate': round(tool_errors / tool_calls, 4) if tool_calls else 0.0,
         'retries': sum(e['type'] == 'auto_retry_start' for e in records),
@@ -452,6 +509,7 @@ def main():
     parser.add_argument('--repeats', type=int, choices=range(1, 6), default=2)
     parser.add_argument('--seconds', type=int, default=120)
     parser.add_argument('--output', type=Path, required=True, help='new JSONL results file')
+    parser.add_argument('--resume', type=Path, help='interrupted JSONL with matching plan_hash to preserve completed slots and continue')
     parser.add_argument('--https-proxy', help='optional isolation-provided HTTP CONNECT proxy URL, without credentials')
     parser.add_argument('--confirm-isolated-and-authorized', action='store_true')
     args = parser.parse_args()
@@ -476,8 +534,8 @@ def main():
     if args.retry_rate_limit < 0 or args.rate_limit_wait < 0:
         parser.error('--retry-rate-limit and --rate-limit-wait must be non-negative')
     if external and (args.submission_dir is None or not args.submission_dir.is_dir()
-                     or args.submission_dir.is_symlink() or any(args.submission_dir.iterdir())):
-        parser.error('provide an empty --submission-dir for external tasks; grade outside the OAuth runner')
+                     or args.submission_dir.is_symlink() or (not args.resume and any(args.submission_dir.iterdir()))):
+        parser.error('provide an empty --submission-dir for external tasks (or pass --resume); grade outside the OAuth runner')
     if args.suite == 'swebench' and not args.swebench_root:
         parser.error('--swebench-root is required for the swebench suite')
     if args.suite == 'tbench' and not args.tbench_root:
@@ -633,10 +691,7 @@ def main():
             c_auth = command([codex_bin, 'login', 'status'], scratch, codex_env, 15, merge_stderr=True)
             if c_auth[:2] != ('exited', 0) or 'logged in' not in c_auth[2].decode(errors='replace').lower():
                 parser.error('Codex CLI is not logged in inside --codex-home')
-        with args.output.open('x', encoding='utf-8') as report:
-            def emit(row):
-                print(json.dumps(row), file=report, flush=True)
-            emit({'type': 'experiment', 'pi': VERSION, 'codex': codex_version, 'model': args.model, 'thinking': args.thinking,
+        header = {'type': 'experiment', 'pi': VERSION, 'codex': codex_version, 'model': args.model, 'thinking': args.thinking,
                   'suite': args.suite, 'split': args.split, 'repeats': args.repeats,
                   'seconds_per_run': args.seconds, 'metrics_schema': 2,
                   'force_compact': (not args.no_force_compact) if args.suite in STATEFUL_SUITES else None,
@@ -663,7 +718,24 @@ def main():
                   'grade_mode': 'separate' if external else 'inline',
                   'runner_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                   'fixtures_sha256': hashlib.sha256(fixture_bytes).hexdigest(),
-                  'template_sha256': hashlib.sha256(TEMPLATE.read_bytes()).hexdigest()})
+                  'template_sha256': hashlib.sha256(TEMPLATE.read_bytes()).hexdigest()}
+        header['plan_hash'] = compute_plan_hash(header)
+        preserved_rows = []
+        to_run = scheduled
+        if args.resume:
+            try:
+                preserved_rows, to_run = load_resumable_state(
+                    args.resume, header, scheduled,
+                    submission_dir=args.submission_dir if external else None,
+                )
+            except (OSError, ValueError, KeyError, TypeError) as err:
+                parser.error(f'cannot resume from {args.resume}: {err}')
+        with args.output.open('x', encoding='utf-8') as report:
+            def emit(row):
+                print(json.dumps(row), file=report, flush=True)
+            emit(header)
+            for row in preserved_rows:
+                emit(row)
 
             def execute_trial(task, arm, repetition):
                 if args.suite == 'recovery':
@@ -687,7 +759,7 @@ def main():
                 return run_one(pi, agent, args.model, args.thinking, args.seconds, task, arm, repetition,
                                scratch, env, codex_bin=codex_bin, codex_env=codex_env)
 
-            for task, arm, repetition in scheduled:
+            for task, arm, repetition in to_run:
                 attempts = 0
                 while True:
                     row = execute_trial(task, arm, repetition)

@@ -1,12 +1,17 @@
+import errno
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'eval'))
 import codex_adapter
+import external_trial
 import report as report_mod
 import run
+import swebench_contracts
 
 
 def jsonl(*records):
@@ -150,3 +155,134 @@ class CodexComparisonTests(unittest.TestCase):
         self.assertEqual(rl_summary['arms']['codex']['median_seconds'], 30.0)
         self.assertEqual(rl_summary['arms']['codex']['median_active_seconds'], 28.0)
         self.assertEqual(rl_summary['arms']['codex']['pass_rate'], 1.0)
+
+    def test_codex_multiturn_resume_does_not_double_count_cumulative_usage(self):
+        # Simulates 3 resumed turns on the same thread_id where Codex CLI emits cumulative
+        # total_token_usage at each turn.completed (1000 -> 3000 -> 6000 input_tokens).
+        raw = jsonl(
+            {'type': 'thread.started', 'thread_id': 'th-multi'},
+            {'type': 'turn.started'},
+            {'type': 'item.completed', 'item': {'id': 'm1', 'type': 'agent_message', 'text': 'p1'}},
+            {'type': 'turn.completed', 'usage': {'input_tokens': 1000, 'cached_input_tokens': 500, 'cache_write_input_tokens': 0, 'output_tokens': 100}},
+            {'type': 'thread.started', 'thread_id': 'th-multi'},
+            {'type': 'turn.started'},
+            {'type': 'item.completed', 'item': {'id': 'm2', 'type': 'agent_message', 'text': 'p2'}},
+            {'type': 'turn.completed', 'usage': {'input_tokens': 3000, 'cached_input_tokens': 2000, 'cache_write_input_tokens': 0, 'output_tokens': 300}},
+            {'type': 'thread.started', 'thread_id': 'th-multi'},
+            {'type': 'turn.started'},
+            {'type': 'item.completed', 'item': {'id': 'm3', 'type': 'agent_message', 'text': 'p3'}},
+            {'type': 'turn.completed', 'usage': {'input_tokens': 6000, 'cached_input_tokens': 4500, 'cache_write_input_tokens': 0, 'output_tokens': 600}},
+        )
+        metrics = codex_adapter.summarize_codex(raw)
+        # Must use latest cumulative snapshot (6000 in, 4500 cached, 600 out => 6600 total), NOT 10000+1000=11000
+        self.assertEqual(metrics['assistant_reported_tokens'], {
+            'input': 1500, 'output': 600, 'cacheRead': 4500, 'cacheWrite': 0, 'totalTokens': 6600,
+        })
+        self.assertEqual(metrics['cache_hit_ratio'], 0.75)
+
+    def test_tool_error_taxonomy_separates_shell_nonzero_from_non_shell_errors(self):
+        codex_raw = jsonl(
+            {'type': 'thread.started', 'thread_id': 'th-tax'},
+            {'type': 'turn.started'},
+            {'type': 'item.completed', 'item': {'id': 'c1', 'type': 'command_execution', 'command': 'rg nope', 'exit_code': 1, 'aggregated_output': ''}},
+            {'type': 'item.completed', 'item': {'id': 'f1', 'type': 'file_change', 'status': 'failed'}},
+            {'type': 'turn.completed', 'usage': {'input_tokens': 100, 'cached_input_tokens': 0, 'output_tokens': 10}},
+        )
+        cm = codex_adapter.summarize_codex(codex_raw)
+        self.assertEqual((cm['tool_errors'], cm['shell_nonzero_exits'], cm['non_shell_tool_errors'], cm['edit_errors']), (2, 1, 1, 1))
+
+        pi_raw = jsonl(
+            {'type': 'session', 'id': 's-tax'},
+            {'type': 'tool_execution_start', 'toolCallId': '1', 'toolName': 'bash', 'args': {'command': 'rg nope'}},
+            {'type': 'tool_execution_end', 'toolCallId': '1', 'toolName': 'bash', 'isError': True, 'result': {}},
+            {'type': 'tool_execution_start', 'toolCallId': '2', 'toolName': 'edit', 'args': {}},
+            {'type': 'tool_execution_end', 'toolCallId': '2', 'toolName': 'edit', 'isError': True, 'result': {}},
+            {'type': 'message_end', 'message': {'role': 'assistant', 'stopReason': 'stop',
+                                                'usage': {'input': 50, 'output': 10, 'cacheRead': 0, 'cacheWrite': 0, 'totalTokens': 60}}},
+            {'type': 'agent_settled', 'aborted': False},
+        )
+        pm = run.summarize(pi_raw)
+        self.assertEqual((pm['tool_errors'], pm['shell_nonzero_exits'], pm['non_shell_tool_errors'], pm['edit_errors']), (2, 1, 1, 1))
+
+    def test_pack_diagnostics_on_enospc_and_max_members(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            work = root / 'work'
+            work.mkdir()
+            (work / 'a.txt').write_text('hello', encoding='utf-8')
+            out_tar = root / 'sub.tar'
+
+            # 1. ENOSPC during write records errno=ENOSPC, stage='write', and unlinks partial tar
+            def boom_addfile(*_args, **_kwargs):
+                raise OSError(errno.ENOSPC, 'No space left on device')
+
+            with patch('tarfile.TarFile.addfile', side_effect=boom_addfile):
+                with self.assertRaises(external_trial.PackError) as ctx:
+                    external_trial.pack(work, out_tar)
+            diag = ctx.exception.diagnostics
+            self.assertEqual(diag['pack_stage'], 'write')
+            self.assertEqual(diag['exception_type'], 'OSError')
+            self.assertEqual(diag['errno'], errno.ENOSPC)
+            self.assertEqual(diag['workspace_file_count'], 1)
+            self.assertIsNotNone(diag['dest_free_bytes'])
+            self.assertFalse(out_tar.exists())
+
+            # 2. MAX_MEMBERS exceeded records stage='scan'
+            with patch.object(external_trial, 'MAX_MEMBERS', 0):
+                with self.assertRaises(external_trial.PackError) as ctx2:
+                    external_trial.pack(work, out_tar)
+            self.assertEqual(ctx2.exception.diagnostics['pack_stage'], 'scan')
+            self.assertEqual(ctx2.exception.diagnostics['exception_type'], 'ValueError')
+
+    def test_resumable_plan_preserves_valid_slots_and_requeues_corrupt_or_failed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            subs = root / 'subs'
+            subs.mkdir()
+            good_tar = subs / 't1-1-stock.tar'
+            good_tar.write_bytes(b'valid-tar-payload')
+            good_sha = external_trial.sha256(good_tar)
+            bad_tar = subs / 't1-1-codex.tar'
+            bad_tar.write_bytes(b'corrupted-bytes')
+
+            header = {
+                'type': 'experiment', 'pi': '1.9.1', 'codex': 'codex-cli 0.174.0',
+                'model': 'openai/gpt-6.2-sol', 'thinking': 'medium', 'suite': 'swebench',
+                'split': 'dev', 'repeats': 1, 'seconds_per_run': 300, 'arms': ['stock', 'codex'],
+                'task_ids': ['t1', 't2'], 'fixtures_sha256': 'abc123', 'force_compact': None,
+            }
+            header['plan_hash'] = run.compute_plan_hash(header)
+            interrupted = root / 'interrupted.jsonl'
+            interrupted.write_text('\n'.join(json.dumps(r) for r in [
+                header,
+                {'task': 't1', 'arm': 'stock', 'repetition': 1, 'status': 'submitted',
+                 'submission': 't1-1-stock.tar', 'submission_sha256': good_sha},
+                {'task': 't1', 'arm': 'codex', 'repetition': 1, 'status': 'submitted',
+                 'submission': 't1-1-codex.tar', 'submission_sha256': '0' * 64},
+                {'task': 't2', 'arm': 'codex', 'repetition': 1, 'status': 'pack_enospc'},
+            ]) + '\n', encoding='utf-8')
+
+            tasks = [{'id': 't1'}, {'id': 't2'}]
+            scheduled = list(run.plan(tasks, 1, candidate='codex'))
+            preserved, remaining = run.load_resumable_state(interrupted, header, scheduled, submission_dir=subs)
+            self.assertEqual([(r['task'], r['arm'], r['repetition']) for r in preserved], [('t1', 'stock', 1)])
+            self.assertEqual([(t['id'], arm, rep) for t, arm, rep in remaining], [
+                ('t1', 'codex', 1), ('t2', 'codex', 1), ('t2', 'stock', 1),
+            ])
+            # Corrupt partial tar was unlinked cleanly so resume can recreate it
+            self.assertFalse(bad_tar.exists())
+            self.assertTrue(good_tar.exists())
+
+            # Mismatched plan_hash must be rejected
+            wrong_header = {**header, 'thinking': 'high'}
+            with self.assertRaises(ValueError):
+                run.load_resumable_state(interrupted, wrong_header, scheduled, submission_dir=subs)
+
+    def test_swebench_public_contracts_cover_all_five_dev_tasks(self):
+        dev_ids = ('pytest-dev__pytest-10356', 'pylint-dev__pylint-8898',
+                   'pydata__xarray-6992', 'pydata__xarray-6938', 'pydata__xarray-7229')
+        for ident in dev_ids:
+            patch_text, targets = swebench_contracts.contract_patch(ident)
+            self.assertIsNotNone(patch_text, ident)
+            self.assertEqual(len(targets), 1, ident)
+            self.assertIn(f'diff --git a/{targets[0]} b/{targets[0]}', patch_text)

@@ -1,4 +1,5 @@
 """Public-only execution for external benchmark tasks; no hidden data enters Pi's runner."""
+import errno
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
@@ -11,6 +12,21 @@ import time
 
 MAX_BYTES = 80 * 1024 * 1024
 MAX_MEMBERS = 30000
+
+
+class PackError(ValueError):
+    """Structured packaging failure with stage, exception/errno, and workspace/disk counters."""
+    def __init__(self, message, diagnostics):
+        super().__init__(message)
+        self.diagnostics = diagnostics
+
+
+def _disk_counters(directory):
+    try:
+        usage = shutil.disk_usage(directory)
+        return usage.free, usage.total
+    except OSError:
+        return None, None
 BEHAVIOR_PROBE = Path(__file__).resolve().parent / 'candidates/behavior-probe.ts'
 DIFF_REVIEWER = Path(__file__).resolve().parent / 'candidates/diff-reviewer.ts'
 REVIEW_KIND = 'reins-diff-reviewer'
@@ -135,39 +151,62 @@ def unpack(archive, work, *, allow_git=False):
 
 
 def pack(work, archive, *, allow_git=False):
+    stage = 'scan'
     size = 0
-    paths = sorted(work.rglob('*'))
-    if len(paths) > MAX_MEMBERS:
-        raise ValueError('too many submission files')
-    destination = archive.open('xb')
+    file_count = 0
     try:
-        with destination, tarfile.open(fileobj=destination, mode='w:') as bundle:
-            for path in paths:
-                rel = path.relative_to(work)
-                if not allow_git and '.git' in rel.parts:
-                    continue
-                info = path.lstat()
-                if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
-                    raise ValueError('invalid submission entry')
-                size += info.st_size
-                if size > MAX_BYTES:
-                    raise ValueError('submission exceeds size limit')
-                item = tarfile.TarInfo(rel.as_posix())
-                if stat.S_ISDIR(info.st_mode):
-                    item.type = tarfile.DIRTYPE
-                    item.mode = 0o755
-                    bundle.addfile(item)
-                else:
-                    item.size = info.st_size
-                    item.mode = 0o755 if info.st_mode & 0o111 else 0o644
-                    with path.open('rb') as src:
-                        bundle.addfile(item, src)
-        if archive.stat().st_size > MAX_BYTES:
-            raise ValueError('submission tar exceeds size limit')
-        return sha256(archive)
-    except BaseException:
-        archive.unlink(missing_ok=True)
-        raise
+        paths = sorted(work.rglob('*'))
+        file_count = len(paths)
+        if file_count > MAX_MEMBERS:
+            raise ValueError('too many submission files')
+        stage = 'open'
+        destination = archive.open('xb')
+        try:
+            stage = 'write'
+            with destination, tarfile.open(fileobj=destination, mode='w:') as bundle:
+                for path in paths:
+                    rel = path.relative_to(work)
+                    if not allow_git and '.git' in rel.parts:
+                        continue
+                    info = path.lstat()
+                    if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+                        raise ValueError('invalid submission entry')
+                    size += info.st_size
+                    if size > MAX_BYTES:
+                        raise ValueError('submission exceeds size limit')
+                    item = tarfile.TarInfo(rel.as_posix())
+                    if stat.S_ISDIR(info.st_mode):
+                        item.type = tarfile.DIRTYPE
+                        item.mode = 0o755
+                        bundle.addfile(item)
+                    else:
+                        item.size = info.st_size
+                        item.mode = 0o755 if info.st_mode & 0o111 else 0o644
+                        with path.open('rb') as src:
+                            bundle.addfile(item, src)
+            stage = 'verify_size'
+            if archive.stat().st_size > MAX_BYTES:
+                raise ValueError('submission tar exceeds size limit')
+            stage = 'digest'
+            return sha256(archive)
+        except BaseException:
+            archive.unlink(missing_ok=True)
+            raise
+    except (OSError, ValueError, tarfile.TarError) as exc:
+        free_bytes, total_bytes = _disk_counters(archive.parent)
+        diagnostics = {
+            'pack_stage': stage,
+            'exception_type': type(exc).__name__,
+            'errno': getattr(exc, 'errno', None),
+            'workspace_file_count': file_count,
+            'workspace_bytes': size,
+            'dest_free_bytes': free_bytes,
+            'dest_total_bytes': total_bytes,
+        }
+        if isinstance(exc, FileExistsError):
+            exc.diagnostics = diagnostics
+            raise
+        raise PackError(f'pack failed at {stage}: {type(exc).__name__}', diagnostics) from exc
 
 
 def run_submission(pi, agent, model, thinking, seconds, task, arm, repetition, scratch, env,
@@ -227,9 +266,18 @@ def run_submission(pi, agent, model, thinking, seconds, task, arm, repetition, s
                 row['metrics']['contract_check_attempts'] = intervention_attempts(entries, CONTRACT_KIND)
             row['status'] = row['failure_category'] = 'submission_invalid'
             filename = f'{task["id"]}-{repetition}-{arm}.tar'
-            digest = pack(work, submission_dir / filename, allow_git=allow_git)
+            dest_tar = submission_dir / filename
+            digest = pack(work, dest_tar, allow_git=allow_git)
+            if not dest_tar.is_file() or sha256(dest_tar) != digest:
+                dest_tar.unlink(missing_ok=True)
+                return row
             row.update(status='submitted', failure_category=None, submission=filename, submission_sha256=digest)
             return row
+    except PackError as err:
+        row['pack_diagnostics'] = err.diagnostics
+        if err.diagnostics.get('errno') == errno.ENOSPC:
+            row['status'] = row['failure_category'] = 'pack_enospc'
+        return row
     except (OSError, ValueError, TypeError, tarfile.TarError):
         return row
     finally:

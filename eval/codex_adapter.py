@@ -120,6 +120,8 @@ def summarize_codex(raw, *, line_timestamps=None, visible_pass=VISIBLE_PASS):
     assistant_messages = 0
     tool_calls = 0
     tool_errors = 0
+    shell_nonzero_exits = 0
+    non_shell_tool_errors = 0
     edit_errors = 0
     retries = 0
     visible_exact = 0
@@ -129,12 +131,17 @@ def summarize_codex(raw, *, line_timestamps=None, visible_pass=VISIBLE_PASS):
     turn_completed = 0
     turn_failed = False
     error_messages = []
-    usage_rows = []
+    # Codex CLI 0.174.0 emits session-cumulative total_token_usage in turn.completed.usage
+    # across resumed turns of the same thread_id. Keep only the latest turn.completed usage
+    # per thread_id to avoid double-counting on multi-turn `codex exec resume` runs.
+    thread_usage = {}
+    current_thread = None
 
     for rec in records:
         ev = rec['type']
         if ev == 'thread.started' and isinstance(rec.get('thread_id'), str):
             thread_id = rec['thread_id']
+            current_thread = thread_id
         elif ev == 'error':
             msg = str(rec.get('message') or '')
             if msg:
@@ -148,7 +155,7 @@ def summarize_codex(raw, *, line_timestamps=None, visible_pass=VISIBLE_PASS):
                 error_messages.append(msg)
         elif ev == 'turn.completed':
             turn_completed += 1
-            usage_rows.append(rec.get('usage') or {})
+            thread_usage[current_thread or f'__anon_{turn_completed}'] = rec.get('usage') or {}
         elif ev == 'item.completed':
             item = rec.get('item') or {}
             itype = item.get('type')
@@ -161,6 +168,7 @@ def summarize_codex(raw, *, line_timestamps=None, visible_pass=VISIBLE_PASS):
                 is_err = (item.get('status') == 'failed') or (type(exit_code) is int and exit_code != 0)
                 if is_err:
                     tool_errors += 1
+                    shell_nonzero_exits += 1
                     if 'apply_patch' in cmd:
                         edit_errors += 1
                 if cmd == 'python3 check.py':
@@ -176,11 +184,13 @@ def summarize_codex(raw, *, line_timestamps=None, visible_pass=VISIBLE_PASS):
                 tool_calls += 1
                 if item.get('status') == 'failed':
                     tool_errors += 1
+                    non_shell_tool_errors += 1
                     edit_errors += 1
             elif itype == 'mcp_tool_call':
                 tool_calls += 1
                 if item.get('status') == 'failed' or item.get('error'):
                     tool_errors += 1
+                    non_shell_tool_errors += 1
             elif itype == 'error':
                 msg = str(item.get('message') or '')
                 if msg:
@@ -191,6 +201,7 @@ def summarize_codex(raw, *, line_timestamps=None, visible_pass=VISIBLE_PASS):
     rate_limited = provider_signal == 'quota_or_rate_limit'
     retry_after = parse_retry_after_seconds(combined_errors) if rate_limited else None
 
+    usage_rows = list(thread_usage.values())
     measured = bool(usage_rows) and all(
         type(u.get('input_tokens')) is int and u['input_tokens'] >= 0
         and type(u.get('output_tokens')) is int and u['output_tokens'] >= 0
@@ -200,18 +211,20 @@ def summarize_codex(raw, *, line_timestamps=None, visible_pass=VISIBLE_PASS):
     if measured:
         total_in_raw = sum(u['input_tokens'] for u in usage_rows)
         cached_vals = [u.get('cached_input_tokens', 0) for u in usage_rows]
+        write_vals = [u.get('cache_write_input_tokens', 0) for u in usage_rows]
         if all(type(v) is int and v >= 0 for v in cached_vals):
             cache_read = sum(cached_vals)
             uncached_in = max(0, total_in_raw - cache_read)
         else:
             cache_read = None
             uncached_in = None
+        cache_write = sum(write_vals) if all(type(v) is int and v >= 0 for v in write_vals) else None
         out_toks = sum(u['output_tokens'] for u in usage_rows)
         tokens = {
             'input': uncached_in,
             'output': out_toks,
             'cacheRead': cache_read,
-            'cacheWrite': 0,
+            'cacheWrite': cache_write,
             'totalTokens': total_in_raw + out_toks,
         }
     else:
@@ -235,6 +248,8 @@ def summarize_codex(raw, *, line_timestamps=None, visible_pass=VISIBLE_PASS):
         'assistant_messages': assistant_messages,
         'tool_calls': tool_calls,
         'tool_errors': tool_errors,
+        'shell_nonzero_exits': shell_nonzero_exits,
+        'non_shell_tool_errors': non_shell_tool_errors,
         'edit_errors': edit_errors,
         'tool_error_rate': round(tool_errors / tool_calls, 4) if tool_calls else 0.0,
         'retries': retries,

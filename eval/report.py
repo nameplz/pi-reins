@@ -8,7 +8,7 @@ from pathlib import Path
 from statistics import median
 
 ARMS = ('stock', 'template')
-V2_SUITES = ('swebench', 'tbench', 'stateful', 'resume-after-edit')
+V2_SUITES = ('swebench', 'tbench', 'stateful', 'resume-after-edit', 'medium-dev')
 FUNCTIONAL_FAILURES = {'localization_miss', 'regression_introduced', 'partial_fix',
                        'constraint_forgotten', 'test_failed'}
 STATUSES = ('pass', 'grade_failed', 'scope_violation')
@@ -40,6 +40,8 @@ def arm_metrics(rows):
     total_tokens = reported_tokens['totalTokens']
     tool_calls = total([m.get('tool_calls') for m in metrics])
     tool_errors = total([m.get('tool_errors') for m in metrics])
+    shell_nonzero_exits = total([m.get('shell_nonzero_exits') for m in metrics])
+    non_shell_tool_errors = total([m.get('non_shell_tool_errors') for m in metrics])
     edit_errors = total([m.get('edit_errors') for m in metrics])
     active_vals = [row.get('active_seconds', (row.get('metrics') or {}).get('active_seconds')) for row in scored_rows]
     backoff_vals = [row.get('backoff_seconds', (row.get('metrics') or {}).get('backoff_seconds')) for row in scored_rows]
@@ -57,6 +59,8 @@ def arm_metrics(rows):
         'visible_check_runs': sum(m > 0 for m in markers) if markers and all(counter(m) for m in markers) else None,
         'tool_calls': tool_calls,
         'tool_errors': tool_errors,
+        'shell_nonzero_exits': shell_nonzero_exits,
+        'non_shell_tool_errors': non_shell_tool_errors,
         'edit_errors': edit_errors,
         'tool_error_rate': (round(tool_errors / tool_calls, 4) if type(tool_calls) is int and type(tool_errors) is int
                             and tool_calls > 0 else (0.0 if tool_calls == 0 else None)),

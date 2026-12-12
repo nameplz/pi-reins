@@ -87,8 +87,10 @@ def main():
                 if graded['task'] != ident:
                     raise ValueError('grader row mismatch')
             row.update(status=graded['status'], failure_category=graded['failure_category'])
-            if 'restored_test_paths' in graded:
-                row['restored_test_paths'] = graded['restored_test_paths']
+            for field in ('restored_test_paths', 'upstream_status', 'upstream_failure_category',
+                          'public_contract_status', 'public_contract_failure_category'):
+                if field in graded:
+                    row[field] = graded[field]
             row.pop('submission', None)
             row.pop('submission_sha256', None)
             print(json.dumps(row), file=report, flush=True)

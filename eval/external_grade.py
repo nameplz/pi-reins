@@ -89,6 +89,37 @@ def grade(work, suite, private, baseline, env, *, reference=False, debug=False):
     return 'pass', None
 
 
+def grade_public_contract(work, private, baseline, env, *, reference=False, debug=False):
+    """Grade only the prompt-aligned public contract + regression checks on a clean copy of work."""
+    touched = inventory(work)
+    changed = {k for k in touched.keys() | baseline.keys() if touched.get(k) != baseline.get(k)}
+    if not reference and changed.intersection(private['immutable_paths']):
+        return 'scope_violation', 'scope_violation'
+    # Apply upstream test_patch too so pass_to_pass regression nodes defined by test_patch exist,
+    # then evaluate pass_to_pass + public_contract_tests (not upstream fail_to_pass).
+    if private.get('test_patch') and not apply(work, private['test_patch'], env):
+        return 'grader_invalid', 'patch_apply_failed'
+    if not apply(work, private['public_contract_patch'], env):
+        return 'grader_invalid', 'patch_apply_failed'
+    env = {**env, 'PYTHONPATH': ':'.join(map(str, (work, work / 'src')))}
+    checks = [
+        (private['pass_to_pass'], 'regression_introduced'),
+        (private['public_contract_tests'],
+         'partial_fix' if changed.intersection(private['gold_files']) else 'localization_miss'),
+    ]
+    for targets, category in checks:
+        if not targets:
+            continue
+        cmd = [sys.executable, '-m', 'pytest', '-q', '-p', 'no:cacheprovider', *targets]
+        outcome, code, output = run.command(cmd, work, env, 75, merge_stderr=debug)
+        status, failure = verdict(outcome, code, category)
+        if status != 'pass':
+            if debug:
+                print(output.decode(errors='replace')[-3500:], file=sys.stderr)
+            return status, failure
+    return 'pass', None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, required=True)
@@ -155,8 +186,20 @@ def main():
                 unpack(submission, work, allow_git=args.suite == 'tbench')
                 if args.suite == 'swebench':
                     row['restored_test_paths'] = restore_workspace_tests(work, tmp / 'work', private)
+            if args.suite == 'swebench' and private.get('public_contract_patch') and private.get('public_contract_tests'):
+                contract_work = tmp / 'contract_work'
+                shutil.copytree(work, contract_work, symlinks=False)
+                pc_status, pc_failure = grade_public_contract(
+                    contract_work, private, baseline, env,
+                    reference=args.probe == 'reference', debug=args.debug_offline,
+                )
+                row['public_contract_status'] = pc_status
+                row['public_contract_failure_category'] = pc_failure
             row['status'], row['failure_category'] = grade(work, args.suite, private, baseline, env,
                                                             reference=args.probe == 'reference', debug=args.debug_offline)
+            if args.suite == 'swebench':
+                row['upstream_status'] = row['status']
+                row['upstream_failure_category'] = row['failure_category']
             row.pop('submission', None)
             row.pop('submission_sha256', None)
             print(json.dumps(row), flush=True)
