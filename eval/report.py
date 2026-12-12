@@ -94,21 +94,27 @@ def lookup_model_pricing(pricing_table: dict[str, Any] | None, model: str | None
         return None
 
 
-def _row_usage_is_complete(row: dict[str, Any]) -> bool:
+def _row_usage_is_complete(row: dict[str, Any], *, is_v3: bool = False) -> bool:
+    if row.get('status') in ('timeout', 'rate_limited', 'output_limit', 'invalid_jsonl', 'interrupted', 'terminated'):
+        return False
     metrics = row.get('metrics') or {}
-    u_status = row.get('usage_status') or metrics.get('usage_status')
-    if u_status in ('partial', 'missing', 'invalid', 'not_applicable'):
+    u_status = row.get('usage_status') if 'usage_status' in row else metrics.get('usage_status')
+    if is_v3:
+        if u_status != 'complete':
+            return False
+    elif u_status is not None and u_status != 'complete':
         return False
     tokens = metrics.get('assistant_reported_tokens') or {}
-    return counter(tokens.get('input')) and counter(tokens.get('cacheRead')) and counter(tokens.get('output'))
+    inp, cr, out, cw, tot = (tokens.get(k) for k in ('input', 'cacheRead', 'output', 'cacheWrite', 'totalTokens'))
+    if not (counter(inp) and counter(cr) and counter(out)):
+        return False
+    if counter(tot) and tot != (inp + cr + out + (cw if counter(cw) else 0)):
+        return False
+    return True
 
 
-def row_cost_usd(row: dict[str, Any], rates: dict[str, Decimal] | None) -> tuple[Decimal | None, Decimal | None]:
-    """Return (exact_cost_usd, lower_bound_cost_usd) using Decimal math.
-
-    Partial/invalid usage rows NEVER produce an exact cost (only lower bound) (#25).
-    Missing cacheWrite when rates['cache_write'] > 0 also blocks exact cost (#25).
-    """
+def row_cost_usd(row: dict[str, Any], rates: dict[str, Decimal] | None, *, is_v3: bool = False) -> tuple[Decimal | None, Decimal | None]:
+    """Return (exact_cost_usd, lower_bound_cost_usd) using Decimal math (#25)."""
     if rates is None:
         return None, None
     metrics = row.get('metrics') or {}
@@ -118,7 +124,7 @@ def row_cost_usd(row: dict[str, Any], rates: dict[str, Decimal] | None) -> tuple
     out = tokens.get('output')
     cw = tokens.get('cacheWrite')
 
-    u_complete = _row_usage_is_complete(row)
+    u_complete = _row_usage_is_complete(row, is_v3=is_v3)
     paid_cwrite_ok = (rates['cache_write'] == Decimal('0')) or counter(cw)
 
     if u_complete and paid_cwrite_ok:
@@ -151,14 +157,14 @@ def row_cost_usd(row: dict[str, Any], rates: dict[str, Decimal] | None) -> tuple
     return None, (lb / ONE_MILLION if any_obs else None)
 
 
-def _row_functional_pass(row: dict[str, Any], *, suite: str | None = None) -> bool | None:
+def _row_functional_pass(row: dict[str, Any], *, suite: str | None = None, is_v3: bool = False) -> bool | None:
     """Determine functional pass strictly without cross-axis fallback (#10)."""
     if 'functional_status' in row:
         fs = row['functional_status']
         if fs in ('pass', 'fail'):
             return fs == 'pass'
         return None  # not_run / ungradable / grader_error -> excluded!
-    if suite == 'swebench' or 'public_contract_status' in row:
+    if 'public_contract_status' in row or (is_v3 and suite == 'swebench'):
         pcs = row.get('public_contract_status')
         if pcs in STATUSES:
             return pcs == 'pass'
@@ -233,18 +239,20 @@ def _paired_axis_summary(pairs_dict: dict[tuple[str, int], dict[str, Any]], cand
     }
 
 
-def _row_verified_self_check(row: dict[str, Any]) -> int | None:
+def _row_verified_self_check(row: dict[str, Any], *, is_v3: bool = False) -> int | None:
     m = row.get('metrics') or {}
     sc = m.get('self_check')
     if isinstance(sc, dict) and isinstance(sc.get('visible'), dict):
         vp = sc['visible'].get('verified_passes')
         if counter(vp):
             return vp
+    if is_v3:
+        return None  # v3 promotion/verification must NEVER silently fall back to raw marker counts (#18)
     mk = m.get('visible_check_pass_markers')
     return mk if counter(mk) else None
 
 
-def arm_metrics(rows, *, rates: dict[str, Decimal] | None = None, suite: str | None = None):
+def arm_metrics(rows, *, rates: dict[str, Decimal] | None = None, suite: str | None = None, is_v3: bool = False):
     statuses = Counter(row['status'] for row in rows)
     rate_limited_runs = statuses.get('rate_limited', 0)
     timeout_runs = statuses.get('timeout', 0)
@@ -253,7 +261,7 @@ def arm_metrics(rows, *, rates: dict[str, Decimal] | None = None, suite: str | N
     failure_categories = Counter(row['failure_category'] for row in scored_rows if row.get('failure_category'))
     tokens = [m.get('assistant_reported_tokens') or {} for m in metrics]
     markers = [m.get('visible_check_pass_markers') for m in metrics]
-    verified_checks = [_row_verified_self_check(r) for r in scored_rows]
+    verified_checks = [_row_verified_self_check(r, is_v3=is_v3) for r in scored_rows]
     reported_tokens = {key: total([u.get(key) for u in tokens]) for key in TOKEN_FIELDS}
     passes = statuses.get('pass', 0)
     total_tokens = reported_tokens['totalTokens']
@@ -273,7 +281,7 @@ def arm_metrics(rows, *, rates: dict[str, Decimal] | None = None, suite: str | N
     cache_hit_ratio = (round(cache_toks / (in_toks + cache_toks), 4)
                        if type(in_toks) is int and type(cache_toks) is int and (in_toks + cache_toks) > 0 else None)
 
-    func_vals = [_row_functional_pass(r, suite=suite) for r in scored_rows if _row_functional_pass(r, suite=suite) is not None]
+    func_vals = [_row_functional_pass(r, suite=suite, is_v3=is_v3) for r in scored_rows if _row_functional_pass(r, suite=suite, is_v3=is_v3) is not None]
     up_vals = [_row_upstream_pass(r) for r in scored_rows if _row_upstream_pass(r) is not None]
     strict_vals = [_row_strict_pass(r) for r in scored_rows if _row_strict_pass(r) is not None]
     scope_vals = [_row_scope_pass(r) for r in scored_rows if _row_scope_pass(r) is not None]
@@ -291,7 +299,7 @@ def arm_metrics(rows, *, rates: dict[str, Decimal] | None = None, suite: str | N
     exact_costs = []
     lb_costs = []
     for r in scored_rows:
-        ex, lb = row_cost_usd(r, rates)
+        ex, lb = row_cost_usd(r, rates, is_v3=is_v3)
         if ex is not None:
             exact_costs.append(ex)
         if lb is not None:
@@ -383,6 +391,7 @@ def report(
     pricing: dict[str, Any] | None = None,
     attempts: list[dict[str, Any]] | None = None,
     allow_legacy: bool = True,
+    allow_legacy_promotion: bool = True,
 ):
     if not records or records[0].get('type') != 'experiment':
         raise ValueError('expected one experiment header followed by run metrics')
@@ -423,13 +432,19 @@ def report(
     rates = lookup_model_pricing(pricing_table, header.get('model'))
     suite_name = header.get('suite', 'smoke')
 
-    arms = {arm: arm_metrics([r for r in runs if r['arm'] == arm], rates=rates, suite=suite_name) for arm in enabled_arms}
+    arms = {arm: arm_metrics([r for r in runs if r['arm'] == arm], rates=rates, suite=suite_name, is_v3=is_v3) for arm in enabled_arms}
     attempt_summary = None
     if attempts is not None:
         if is_v3:
+            seen_att = set()
             for a in attempts:
                 if a.get('plan_hash') != header['plan_hash']:
                     raise ValueError('attempt ledger plan_hash does not match experiment header')
+                s_idx, _ = plan_mod.validate_slot(a, header, require_slot_index=True)
+                att_num = a.get('attempt')
+                if type(att_num) is not int or att_num < 1 or (s_idx, att_num) in seen_att:
+                    raise ValueError(f'invalid or duplicate attempt ({s_idx}, {att_num!r}) in attempts ledger')
+                seen_att.add((s_idx, att_num))
         attempt_summary = {
             'total_attempts': len(attempts),
             'statuses': dict(Counter(a.get('status') for a in attempts)),
@@ -473,18 +488,34 @@ def report(
                   and all(r['status'] in STATUSES for r in runs))
     candidate = enabled_arms[1]
 
-    # Separate usage validity (independent of pricing table) from priced validity (#25)
-    func_complete = [p for p in complete if _row_functional_pass(p['stock'], suite=suite_name) is not None and _row_functional_pass(p[candidate], suite=suite_name) is not None]
+    func_complete = [p for p in complete if _row_functional_pass(p['stock'], suite=suite_name, is_v3=is_v3) is not None and _row_functional_pass(p[candidate], suite=suite_name, is_v3=is_v3) is not None]
     up_complete = [p for p in complete if _row_upstream_pass(p['stock']) is not None and _row_upstream_pass(p[candidate]) is not None]
-    usage_complete = [p for p in complete if _row_usage_is_complete(p['stock']) and _row_usage_is_complete(p[candidate])]
+    usage_complete = [p for p in complete if _row_usage_is_complete(p['stock'], is_v3=is_v3) and _row_usage_is_complete(p[candidate], is_v3=is_v3)]
     priced_complete = [
         p for p in complete
-        if row_cost_usd(p['stock'], rates)[0] is not None and row_cost_usd(p[candidate], rates)[0] is not None
+        if row_cost_usd(p['stock'], rates, is_v3=is_v3)[0] is not None and row_cost_usd(p[candidate], rates, is_v3=is_v3)[0] is not None
     ]
     timing_complete = [
         p for p in complete
         if _finite_nonneg(p['stock'].get('active_seconds', (p['stock'].get('metrics') or {}).get('active_seconds')))
         and _finite_nonneg(p[candidate].get('active_seconds', (p[candidate].get('metrics') or {}).get('active_seconds')))
+    ]
+    priced_pair_ids = [
+        f'{tid}#rep{rep_num}' for (tid, rep_num), p in pairs.items()
+        if len(p) == 2 and row_cost_usd(p['stock'], rates, is_v3=is_v3)[0] is not None
+        and row_cost_usd(p[candidate], rates, is_v3=is_v3)[0] is not None
+    ]
+    timing_pair_ids = [
+        f'{tid}#rep{rep_num}' for (tid, rep_num), p in pairs.items()
+        if len(p) == 2
+        and _finite_nonneg(p['stock'].get('active_seconds', (p['stock'].get('metrics') or {}).get('active_seconds')))
+        and _finite_nonneg(p[candidate].get('active_seconds', (p[candidate].get('metrics') or {}).get('active_seconds')))
+    ]
+    both_solved_pair_ids = [
+        f'{tid}#rep{rep_num}' for (tid, rep_num), p in pairs.items()
+        if len(p) == 2
+        and _row_functional_pass(p['stock'], suite=suite_name, is_v3=is_v3) is True
+        and _row_functional_pass(p[candidate], suite=suite_name, is_v3=is_v3) is True
     ]
     excluded_pairs = []
     for (tid, rep_num), pair in pairs.items():
@@ -495,6 +526,11 @@ def report(
                 'task': tid, 'repetition': rep_num,
                 'reason': f"{pair['stock']['status']}_vs_{pair[candidate]['status']}",
             })
+        elif _row_functional_pass(pair['stock'], suite=suite_name, is_v3=is_v3) is None or _row_functional_pass(pair[candidate], suite=suite_name, is_v3=is_v3) is None:
+            excluded_pairs.append({
+                'task': tid, 'repetition': rep_num,
+                'reason': 'functional_axis_ungraded_or_invalid',
+            })
 
     coverage = {
         'planned_pairs': len(pairs),
@@ -503,11 +539,13 @@ def report(
         'upstream_complete_pairs': len(up_complete),
         'usage_complete_pairs': len(usage_complete),
         'priced_complete_pairs': len(priced_complete),
+        'priced_complete_pair_ids': priced_pair_ids,
         'timing_complete_pairs': len(timing_complete),
+        'timing_complete_pair_ids': timing_pair_ids,
         'excluded_pairs': excluded_pairs,
     }
     paired_axes = {
-        'functional': _paired_axis_summary(pairs, candidate, lambda r: _row_functional_pass(r, suite=suite_name)),
+        'functional': _paired_axis_summary(pairs, candidate, lambda r: _row_functional_pass(r, suite=suite_name, is_v3=is_v3)),
         'upstream': _paired_axis_summary(pairs, candidate, _row_upstream_pass),
         'strict': _paired_axis_summary(pairs, candidate, _row_strict_pass),
         'scope': _paired_axis_summary(pairs, candidate, _row_scope_pass),
@@ -515,16 +553,30 @@ def report(
     integrity_violation_count = sum(1 for r in runs if r.get('integrity_status') == 'violation')
 
     if enabled_arms == ('stock', 'codex'):
-        comparable = [p for p in complete if p['stock']['status'] in STATUSES and p['codex']['status'] in STATUSES]
-        stock_wins = sum(p['stock']['status'] == 'pass' and p['codex']['status'] != 'pass' for p in comparable)
-        codex_wins = sum(p['codex']['status'] == 'pass' and p['stock']['status'] != 'pass' for p in comparable)
+        comparable = [
+            p for p in complete
+            if p['stock']['status'] in STATUSES and p['codex']['status'] in STATUSES
+            and _row_functional_pass(p['stock'], suite=suite_name, is_v3=is_v3) is not None
+            and _row_functional_pass(p['codex'], suite=suite_name, is_v3=is_v3) is not None
+        ]
+        stock_wins = sum(
+            _row_functional_pass(p['stock'], suite=suite_name, is_v3=is_v3) is True
+            and _row_functional_pass(p['codex'], suite=suite_name, is_v3=is_v3) is False
+            for p in comparable
+        )
+        codex_wins = sum(
+            _row_functional_pass(p['codex'], suite=suite_name, is_v3=is_v3) is True
+            and _row_functional_pass(p['stock'], suite=suite_name, is_v3=is_v3) is False
+            for p in comparable
+        )
         ties = len(comparable) - stock_wins - codex_wins
         per_task = {
-            task: {arm: arm_metrics([r for r in runs if r['task'] == task and r['arm'] == arm], rates=rates, suite=suite_name) for arm in enabled_arms}
+            task: {arm: arm_metrics([r for r in runs if r['task'] == task and r['arm'] == arm], rates=rates, suite=suite_name, is_v3=is_v3) for arm in enabled_arms}
             for task in task_ids
         }
-        decision = 'head_to_head_comparison_complete' if all_scored else 'incomplete_or_interrupted'
-        if all_scored and integrity_violation_count > 0:
+        fully_complete = all_scored and len(func_complete) == len(pairs)
+        decision = 'head_to_head_comparison_complete' if fully_complete else 'incomplete_or_interrupted'
+        if fully_complete and integrity_violation_count > 0:
             decision = 'head_to_head_complete_with_integrity_violations'
         res = {
             'suite': suite_name, 'split': header['split'], 'model': header['model'],
@@ -532,11 +584,12 @@ def report(
             'legacy_mode': not is_v3, 'pricing': pricing_meta,
             'planned_runs': planned, 'observed_runs': len(runs), 'complete_pairs': len(complete),
             'comparable_pairs': len(comparable), 'coverage': coverage, 'paired': paired_axes,
-            'both_solved_pairs': paired_axes['functional']['both_pass'],
+            'both_solved_pairs': len(both_solved_pair_ids),
+            'both_solved_pair_ids': both_solved_pair_ids,
             'integrity_violations': integrity_violation_count,
             'comparable_pair_costs_usd': {
-                'stock': _complete_pair_cost(priced_complete, 'stock', rates),
-                'codex': _complete_pair_cost(priced_complete, 'codex', rates),
+                'stock': _complete_pair_cost(comparable, 'stock', rates),
+                'codex': _complete_pair_cost(comparable, 'codex', rates),
             },
             'arms': arms, 'per_task': per_task,
             'paired_stock_wins': stock_wins, 'paired_codex_wins': codex_wins, 'paired_ties': ties,
@@ -579,6 +632,8 @@ def report(
         decision = 'do_not_advance'
     elif None in (tokens_a, tokens_b) or time_b > 1.2 * time_a or tokens_b > 1.2 * tokens_a:
         decision = 'inspect_usage_before_advancing'
+    elif (not is_v3) and (not allow_legacy_promotion):
+        decision = 'legacy_read_only_no_promotion'
     else:
         decision = 'pilot_gate_passed_not_a_default_change'
     res = {
@@ -632,7 +687,10 @@ def main():
             if args.attempts is not None else None
         )
         pricing_table = load_pricing(args.pricing)
-        summary = report(rows, pricing=pricing_table, attempts=attempts_rows, allow_legacy=args.legacy)
+        summary = report(
+            rows, pricing=pricing_table, attempts=attempts_rows,
+            allow_legacy=args.legacy, allow_legacy_promotion=False,
+        )
         rendered = format_markdown(summary) if args.format == 'markdown' else json.dumps(summary, indent=2) + '\n'
         if args.output is not None:
             args.output.parent.mkdir(parents=True, exist_ok=True)

@@ -32,8 +32,8 @@ ADMISSION_SCHEMA = 1
 
 # Strictly pure Dev-only manifests (zero holdout records in these files; mixed manifests are NEVER opened)
 PURE_DEV_MANIFESTS = (
-    ('medium-dev', 'eval/medium_dev.json'),
-    ('resume-after-edit', 'eval/resume_after_edit.json'),
+    ('medium-dev', 'eval/public/medium_dev.json'),
+    ('resume-after-edit', 'eval/public/resume_after_edit.json'),
 )
 
 # Dev-only unit test modules (excludes legacy mixed-manifest tests test_eval.py / test_benchmark_v2.py)
@@ -101,7 +101,7 @@ def _gate_dev_isolation(obs: _AuditObserver) -> tuple[bool, dict[str, Any]]:
                 errors.append(f'{suite_name}: {err}')
         elif suite_name == 'resume-after-edit':
             try:
-                stateful_trial.validate_stateful_tasks(data)
+                stateful_trial.validate_stateful_tasks(data, allow_public_only=True)
             except ValueError as err:
                 errors.append(f'{suite_name}: {err}')
             for t in data:
@@ -162,8 +162,12 @@ def _gate_docker_image_isolation(obs: _AuditObserver, *, require_docker: bool = 
                     'import run, plan, workspace, telemetry, codex_adapter, external_trial, stateful_trial\n'
                     'assert not pathlib.Path("/opt/reins/eval/swebench_contracts.py").exists()\n'
                     'assert not pathlib.Path("/opt/reins/eval/external_grade.py").exists()\n'
+                    'assert not pathlib.Path("/opt/reins/eval/medium_dev.json").exists()\n'
+                    'assert not pathlib.Path("/opt/reins/eval/maintenance.json").exists()\n'
+                    'assert not pathlib.Path("/opt/reins/eval/tasks.json").exists()\n'
+                    'assert pathlib.Path("/opt/reins/eval/public/medium_dev.json").is_file()\n'
                     'HIDDEN = {"grade", "functional_grade", "constraint_grade", "reference_patch", "test_patch"}\n'
-                    'for p in pathlib.Path("/opt/reins/eval").glob("*.json"):\n'
+                    'for p in pathlib.Path("/opt/reins/eval").rglob("*.json"):\n'
                     '    d = json.loads(p.read_text())\n'
                     '    if isinstance(d, list):\n'
                     '        for t in d:\n'
@@ -205,7 +209,12 @@ def _gate_docker_image_isolation(obs: _AuditObserver, *, require_docker: bool = 
 
 
 def _gate_dev_fixtures_and_mutants(obs: _AuditObserver) -> tuple[bool, dict[str, Any]]:
-    proc = obs.run_local([sys.executable, '-B', '-m', 'unittest', 'tests.test_medium_dev', '-v'], timeout=60)
+    proc = obs.run_local([
+        sys.executable, '-B', '-m', 'unittest',
+        'tests.test_medium_dev',
+        'tests.test_v3_fixtures.V3FixturesAndMutantsTests.test_medium_dev_graders_kill_all_twelve_mutants_individually',
+        '-v',
+    ], timeout=90)
     tail = (proc.stderr or proc.stdout).strip().splitlines()[-3:]
     return proc.returncode == 0, {'returncode': proc.returncode, 'summary_tail': tail}
 
@@ -239,10 +248,12 @@ def _gate_fault_injection_and_plan(obs: _AuditObserver, *, plan_path: Path | Non
 
     if plan_path is not None:
         p = plan_mod.load_plan(plan_path)
+        if p.get('split') != 'dev':
+            return False, {'error': f'admission only permits dev split, got {p.get("split")!r}'}
         plan_mod.verify_role_bundle(p, ROOT / 'eval', role='runner')
         plan_mod.verify_role_bundle(p, ROOT / 'eval', role='grader')
     else:
-        med_tasks = obs.read_json(ROOT / 'eval/medium_dev.json')
+        med_tasks = obs.read_json(ROOT / 'eval/public/medium_dev.json')
         p = plan_mod.build_plan(
             pi_version=run_mod.VERSION,
             codex_version='codex-cli 0.174.0',
@@ -258,7 +269,7 @@ def _gate_fault_injection_and_plan(obs: _AuditObserver, *, plan_path: Path | Non
             arms=['stock', 'codex'],
             force_compact=None,
             tasks=med_tasks,
-            fixtures_sha256=plan_mod.sha256_file(ROOT / 'eval/medium_dev.json'),
+            fixtures_sha256=plan_mod.sha256_file(ROOT / 'eval/public/medium_dev.json'),
             template_sha256=plan_mod.sha256_file(ROOT / 'prompts/reins-verify.md'),
             candidate_sha256=None,
             scope_policy_sha256=ws.scope_policy_sha256(),

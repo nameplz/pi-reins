@@ -33,13 +33,17 @@ SUITES = {'smoke': TASKS, 'maintenance': ROOT / 'eval/maintenance.json', 'medium
           'tbench': ROOT / 'eval/tbench_subset.json',
           'stateful': ROOT / 'eval/stateful.json',
           'resume-after-edit': ROOT / 'eval/resume_after_edit.json'}
+PUBLIC_SUITES = {
+    'medium-dev': ROOT / 'eval/public/medium_dev.json',
+    'resume-after-edit': ROOT / 'eval/public/resume_after_edit.json',
+}
 STATEFUL_SUITES = ('stateful', 'resume-after-edit')
 PLAN_HASH_KEYS = plan_mod.LEGACY_V2_PLAN_HASH_KEYS
 VALID_RESUMABLE_STATUSES = ('pass', 'grade_failed', 'scope_violation', 'submitted', 'timeout', 'ungradable')
 ALLOWED_PRIOR_STATUSES = set(VALID_RESUMABLE_STATUSES) | {
     'rate_limited', 'pi_failed', 'codex_failed', 'invalid_jsonl', 'output_limit',
     'submission_invalid', 'pack_enospc', 'session_mismatch', 'grader_invalid', 'grader_timeout',
-    'interrupted', 'terminated',
+    'interrupted', 'terminated', 'fixture_invalid', 'compaction_failed',
 }
 REQUIRED_ADMISSION_GATES = (
     'dev_isolation',
@@ -58,7 +62,7 @@ def compute_plan_hash(header):
 
 
 def validate_admission_receipt(receipt_path, *, eval_dir, expected_plan=None):
-    """Strictly verify an offline Dev-only admission.json receipt before any OAuth/provider call (#1, #3)."""
+    """Strictly verify an offline Dev-only admission.json receipt bound to expected_plan before OAuth (#1, #3)."""
     receipt = json.loads(Path(receipt_path).read_text(encoding='utf-8'))
     if not isinstance(receipt, dict):
         raise ValueError('admission receipt must be a JSON object')
@@ -77,28 +81,32 @@ def validate_admission_receipt(receipt_path, *, eval_dir, expected_plan=None):
         g = gates.get(gate_name)
         if not isinstance(g, dict) or g.get('passed') is not True:
             raise ValueError(f'mandatory admission gate {gate_name!r} did not pass')
-        details = g.get('details') or {}
+        details = g.get('details')
+        if not isinstance(details, dict) or not details:
+            raise ValueError(f'mandatory admission gate {gate_name!r} missing execution details')
         if details.get('skipped') is True:
             raise ValueError(f'mandatory admission gate {gate_name!r} was skipped')
     current_runner = plan_mod.compute_runner_bundle_sha256(eval_dir, strict=True)
     if receipt.get('runner_bundle_sha256') != current_runner:
         raise ValueError('admission receipt runner_bundle_sha256 is stale or missing')
     if expected_plan is not None:
-        if receipt.get('plan_hash') is not None and receipt.get('plan_hash') != expected_plan['plan_hash']:
-            raise ValueError('admission receipt plan_hash does not match active plan')
-        if receipt.get('grader_bundle_sha256') and expected_plan.get('grader_sha256'):
-            if receipt['grader_bundle_sha256'] != expected_plan['grader_sha256']:
-                raise ValueError('admission receipt grader_bundle_sha256 does not match active plan')
+        r_plan_hash = receipt.get('plan_hash')
+        if not isinstance(r_plan_hash, str) or r_plan_hash != expected_plan['plan_hash']:
+            raise ValueError('admission receipt plan_hash is missing or does not match active plan')
+        r_grader = receipt.get('grader_bundle_sha256')
+        if not isinstance(r_grader, dict) or r_grader != expected_plan.get('grader_sha256'):
+            raise ValueError('admission receipt grader_bundle_sha256 is missing or does not match active plan')
     return receipt
 
 
 def load_resumable_state(resume_path, expected_header, scheduled, *, submission_dir=None,
-                         recover_truncated_tail=False, quarantine_corrupt=False):
+                         recover_truncated_tail=False, quarantine_corrupt=False,
+                         fail_on_corrupt_tar=False):
     """Validate an interrupted JSONL against expected_header and return (preserved_rows, remaining_slots).
 
-    Finds LF boundary on raw bytes before UTF-8 decoding (#13), recalculates plan_hash,
-    rejects unknown statuses/duplicate/out-of-plan/bad-slot rows (#6, #13), preserves
-    timeout and valid submitted/grader_invalid rows, and optionally quarantines corrupt tars.
+    Enforces validate_header, shard executed_slots, required v3 slot_index (#6),
+    raw-byte LF recovery (#13), preserves valid-tar submitted/grader_invalid/grader_timeout
+    for re-grading without re-calling models, and aborts or quarantines corrupt tars cleanly.
     """
     raw_bytes = Path(resume_path).read_bytes()
     if raw_bytes and not raw_bytes.endswith(b'\n'):
@@ -114,18 +122,20 @@ def load_resumable_state(resume_path, expected_header, scheduled, *, submission_
     if prior_header.get('type') != 'experiment':
         raise ValueError('resume file missing experiment header')
     is_v3 = expected_header.get('plan_schema') == plan_mod.PLAN_SCHEMA
-    expected_hash = compute_plan_hash(expected_header)
-    recalculated_prior = compute_plan_hash(prior_header)
-    stored_prior = prior_header.get('plan_hash')
-    if is_v3 and not stored_prior:
-        raise ValueError('v3 resume header missing plan_hash')
-    if stored_prior is not None and stored_prior != recalculated_prior:
-        raise ValueError('resume header plan_hash does not match recalculated canonical hash')
-    if recalculated_prior != expected_hash:
-        raise ValueError('resume plan_hash mismatch; refusing to mix incompatible runs')
+    if is_v3:
+        plan_mod.validate_header(prior_header, expected_header)
+        shard_slots = set(prior_header['executed_slots']) if prior_header.get('executed_slots') is not None else None
+    else:
+        expected_hash = compute_plan_hash(expected_header)
+        recalculated_prior = compute_plan_hash(prior_header)
+        stored_prior = prior_header.get('plan_hash')
+        if stored_prior is not None and stored_prior != recalculated_prior:
+            raise ValueError('resume header plan_hash does not match recalculated canonical hash')
+        if recalculated_prior != expected_hash:
+            raise ValueError('resume plan_hash mismatch; refusing to mix incompatible runs')
+        shard_slots = None
 
     scheduled_keys = {(task['id'], arm, repetition) for task, arm, repetition in scheduled}
-    slot_lookup = plan_mod.schedule_lookup(expected_header) if is_v3 and expected_header.get('schedule') else None
     valid_by_slot = {}
     seen_slots = set()
     for line_no, line in enumerate(raw_lines[1:], start=2):
@@ -133,31 +143,33 @@ def load_resumable_state(resume_path, expected_header, scheduled, *, submission_
             row = json.loads(line)
         except json.JSONDecodeError as err:
             raise ValueError(f'malformed JSON in resume file line {line_no}: {err}') from err
-        rep_val = row.get('repetition')
-        if type(rep_val) is not int:
-            raise ValueError(f'invalid repetition type in resume file line {line_no}: {rep_val!r}')
-        slot = (row.get('task'), row.get('arm'), rep_val)
-        if slot not in scheduled_keys:
-            raise ValueError(f'out-of-plan slot in resume file: {slot!r}')
-        if slot_lookup is not None and 'slot_index' in row and row['slot_index'] is not None:
-            if type(row['slot_index']) is not int or row['slot_index'] != slot_lookup[slot]:
-                raise ValueError(f'slot_index mismatch in resume file line {line_no}: {row.get("slot_index")!r}')
+        if is_v3:
+            _, slot = plan_mod.validate_slot(row, expected_header, executed_slots=shard_slots, require_slot_index=True)
+            if slot not in scheduled_keys:
+                raise ValueError(f'slot {slot!r} not in active scheduled subset')
+        else:
+            rep_val = row.get('repetition')
+            if type(rep_val) is not int:
+                raise ValueError(f'invalid repetition type in resume file line {line_no}: {rep_val!r}')
+            slot = (row.get('task'), row.get('arm'), rep_val)
+            if slot not in scheduled_keys:
+                raise ValueError(f'out-of-plan slot in resume file: {slot!r}')
         if slot in seen_slots:
             raise ValueError(f'duplicate slot in resume file: {slot!r}')
         seen_slots.add(slot)
         status = row.get('status')
         if status not in ALLOWED_PRIOR_STATUSES:
             raise ValueError(f'unknown status {status!r} in resume file line {line_no}')
-        if status not in VALID_RESUMABLE_STATUSES and status != 'grader_invalid':
+        if status not in VALID_RESUMABLE_STATUSES and status not in ('grader_invalid', 'grader_timeout'):
             continue
-        if status in ('submitted', 'grader_invalid') and submission_dir is not None:
+        if status in ('submitted', 'grader_invalid', 'grader_timeout') and submission_dir is not None:
             sub_dir = Path(submission_dir)
             if sub_dir.is_symlink() or not sub_dir.is_dir():
                 raise ValueError(f'submission_dir is invalid or a symlink: {sub_dir}')
             try:
                 plan_mod.validate_submission_file(row, sub_dir)
-            except ValueError:
-                if status == 'grader_invalid':
+            except ValueError as err:
+                if status in ('grader_invalid', 'grader_timeout'):
                     continue
                 if quarantine_corrupt:
                     sub_name = row.get('submission')
@@ -167,8 +179,11 @@ def load_resumable_state(resume_path, expected_header, scheduled, *, submission_
                             q_dir = sub_dir / '.quarantine'
                             q_dir.mkdir(exist_ok=True)
                             bad_path.replace(q_dir / f'{sub_name}.corrupt.{os.getpid()}')
+                    continue
+                if fail_on_corrupt_tar:
+                    raise ValueError(f'corrupt submission tar for {slot!r} (pass --quarantine-corrupt to quarantine): {err}') from err
                 continue
-        elif status == 'grader_invalid':
+        elif status in ('grader_invalid', 'grader_timeout'):
             continue
         valid_by_slot[slot] = row
     preserved = []
@@ -244,6 +259,7 @@ def summarize(raw, *, line_timestamps=None, allow_partial=False):
     rate_limited = provider_signal == 'quota_or_rate_limit'
     retry_after = codex_adapter.parse_retry_after_seconds(failure) if rate_limited else None
     usage = []
+    observed_msgs = []
     unmetered_retries = 0
     invalid_usage = False
     for index, (event_index, message) in enumerate(assistant):
@@ -253,27 +269,54 @@ def summarize(raw, *, line_timestamps=None, allow_partial=False):
                 and any(e['type'] == 'auto_retry_start' for e in records[event_index + 1:next_index])):
             unmetered_retries += 1
             continue
-        # Validate non-bool non-negative ints when present
+        msg_bad = False
         for k in TOKEN_FIELDS:
             v = reported.get(k)
             if v is not None and not telemetry.is_nonneg_int(v):
                 invalid_usage = True
+                msg_bad = True
+        # Check component sum consistency when all core fields + totalTokens are present (#16)
+        inp_v, out_v, cr_v, cw_v, tot_v = (reported.get(k) for k in TOKEN_FIELDS)
+        if not msg_bad and telemetry.is_nonneg_int(tot_v):
+            if telemetry.is_nonneg_int(inp_v) and telemetry.is_nonneg_int(out_v):
+                expected_tot = inp_v + out_v + (cr_v if telemetry.is_nonneg_int(cr_v) else 0) + (cw_v if telemetry.is_nonneg_int(cw_v) else 0)
+                if tot_v != expected_tot:
+                    invalid_usage = True
+                    msg_bad = True
+        if not msg_bad:
+            observed_msgs.append(reported)
         usage.append(reported)
-    complete = (bool(records) and records[0]['type'] == 'session' and bool(messages)
+
+    session_events = [e for e in records if e.get('type') == 'session']
+    session_ids = [e.get('id') for e in session_events]
+    non_null_ids = [sid for sid in session_ids if sid]
+    if not session_events:
+        unique_session = False
+    elif len(session_events) == 1:
+        unique_session = True
+    else:
+        unique_session = len(non_null_ids) == len(session_events) and len(set(non_null_ids)) == 1
+    complete = (bool(records) and records[0]['type'] == 'session' and unique_session and bool(messages)
                 and settled.get('aborted') is False and messages[-1].get('stopReason') == 'stop')
+    # Complete usage requires non-empty usage with input, output, cacheRead, and consistent totalTokens > 0 on every message (#16)
     measured = (not invalid_usage) and bool(usage) and all(
-        telemetry.is_nonneg_int(u.get('totalTokens')) and u['totalTokens'] > 0 for u in usage
+        telemetry.is_nonneg_int(u.get('totalTokens')) and u['totalTokens'] > 0
+        and telemetry.is_nonneg_int(u.get('input')) and telemetry.is_nonneg_int(u.get('output'))
+        and telemetry.is_nonneg_int(u.get('cacheRead'))
+        for u in usage
     )
     tokens = {}
     for key in TOKEN_FIELDS:
         values = [u.get(key) for u in usage]
         tokens[key] = sum(values) if measured and all(telemetry.is_nonneg_int(v) for v in values) else None
 
+    observed_tokens = telemetry.merge_observed_lower_bound(observed_msgs) if not invalid_usage else {k: None for k in TOKEN_FIELDS}
+
     if invalid_usage:
         usage_status = 'invalid'
-    elif not usage or tokens['totalTokens'] is None:
+    elif not usage or (tokens['totalTokens'] is None and observed_tokens.get('totalTokens') is None):
         usage_status = 'missing'
-    elif not complete or unmetered_retries > 0:
+    elif not measured or not complete or unmetered_retries > 0:
         usage_status = 'partial'
     else:
         usage_status = 'complete'
@@ -283,6 +326,7 @@ def summarize(raw, *, line_timestamps=None, allow_partial=False):
     active_seconds, backoff_seconds = codex_adapter.timing_breakdown(records, line_timestamps, backend='pi')
     return {
         'complete': complete,
+        'unique_session_ids': len(set(session_ids)),
         'provider_signal': provider_signal,
         'rate_limited': rate_limited,
         'retry_after_seconds': retry_after,
@@ -290,13 +334,13 @@ def summarize(raw, *, line_timestamps=None, allow_partial=False):
         'retries': sum(e['type'] == 'auto_retry_start' for e in records),
         'compactions': sum(e['type'] == 'compaction_start' for e in records),
         'assistant_reported_tokens': tokens,
-        'observed_tokens': dict(tokens),
+        'observed_tokens': observed_tokens,
         'usage_status': usage_status,
         'cache_write_reporting': 'reported' if tokens.get('cacheWrite') is not None else 'unavailable',
         'unmetered_turns': unmetered_retries,
         'unmetered_assistant_retries': unmetered_retries,
         'usage_components': {
-            'assistant': dict(tokens),
+            'assistant': dict(observed_tokens),
             'compaction': None,
             'reviewer': None,
         },
@@ -460,6 +504,21 @@ def run_one(pi, agent, model, thinking, seconds, task, arm, repetition, scratch,
         ws_diag = None
 
         if outcome == 'exited' and capture.has_truncated_tail:
+            # Still summarize valid LF prefix as lower-bound observed_tokens while marking invalid_jsonl (#15)
+            if stream:
+                try:
+                    metrics = (
+                        codex_adapter.summarize_codex(stream, line_timestamps=timestamps, allow_partial=True)
+                        if arm == 'codex'
+                        else summarize(stream, line_timestamps=timestamps, allow_partial=True)
+                    )
+                    if isinstance(metrics, dict):
+                        metrics.pop('thread_id', None)
+                        metrics['complete'] = False
+                        metrics['usage_status'] = 'partial'
+                        metrics['assistant_reported_tokens'] = {k: None for k in TOKEN_FIELDS}
+                except (ValueError, AttributeError, TypeError):
+                    metrics = None
             outcome = execution_status = 'invalid_jsonl'
         elif stream:
             try:
@@ -757,8 +816,8 @@ def main():
         parser.error('--upstream-root is required for the upstream suite')
     external = args.suite in ('swebench', 'tbench')
     codex_mode = not args.stock_only and args.candidate == 'codex'
-    if args.suite == 'compaction' and codex_mode:
-        parser.error('--candidate codex is not supported on the Pi RPC compaction suite')
+    if args.suite == 'compaction' and not args.stock_only and args.candidate != 'compaction_hint':
+        parser.error('compaction suite requires --stock-only or --candidate compaction_hint')
     if not args.stock_only and args.candidate == 'compaction_hint' and args.suite not in ('compaction', *STATEFUL_SUITES):
         parser.error('--candidate compaction_hint is only supported on compaction and stateful suites')
     if codex_mode:
@@ -806,14 +865,13 @@ def main():
         if not valid_proxy:
             parser.error('proxy must be http://host:port with no credentials or extra URL components')
 
-    # Verify offline admission receipt BEFORE any OAuth or model check (#1, #3)
-    if args.admission is not None:
-        try:
-            validate_admission_receipt(args.admission, eval_dir=ROOT / 'eval', expected_plan=loaded_plan)
-        except (OSError, ValueError, TypeError) as err:
-            parser.error(f'invalid --admission receipt: {err}')
-
-    manifest_path = args.manifest if args.manifest and args.suite in ('swebench', 'tbench', *STATEFUL_SUITES) else SUITES[args.suite]
+    # Resolve canonical public manifest so host and runner image compute identical fixtures_sha256 & plan_hash (#4, #5)
+    if args.manifest is not None:
+        manifest_path = args.manifest
+    elif args.suite in PUBLIC_SUITES and PUBLIC_SUITES[args.suite].is_file():
+        manifest_path = PUBLIC_SUITES[args.suite]
+    else:
+        manifest_path = SUITES[args.suite]
     fixture_bytes = manifest_path.read_bytes()
     all_tasks = json.loads(fixture_bytes)
     if external:
@@ -832,7 +890,7 @@ def main():
             parser.error('invalid public external manifest or SHA-256 archive pin')
     elif args.suite in STATEFUL_SUITES:
         import stateful_trial
-        stateful_trial.validate_stateful_tasks(all_tasks)
+        stateful_trial.validate_stateful_tasks(all_tasks, allow_public_only=(manifest_path == PUBLIC_SUITES.get(args.suite)))
     tasks = [t for t in all_tasks if t['split'] == args.split]
     if not tasks or len({t['id'] for t in tasks}) != len(tasks):
         parser.error('fixture split must have tasks with distinct IDs')
@@ -934,6 +992,11 @@ def main():
     )
 
     if args.plan_only:
+        if args.admission is not None:
+            try:
+                validate_admission_receipt(args.admission, eval_dir=ROOT / 'eval', expected_plan=canonical_plan)
+            except (OSError, ValueError, TypeError) as err:
+                parser.error(f'invalid --admission receipt: {err}')
         plan_mod.write_plan(canonical_plan, args.plan_out)
         print(json.dumps({'plan_hash': canonical_plan['plan_hash'], 'planned_runs': canonical_plan['planned_runs']}))
         return 0
@@ -946,6 +1009,22 @@ def main():
             canonical_plan = loaded_plan
         except (OSError, ValueError, TypeError) as err:
             parser.error(f'invalid --plan: {err}')
+
+    # Verify offline admission receipt bound to canonical_plan BEFORE any OAuth or provider check (#1, #3)
+    if args.admission is not None:
+        try:
+            validate_admission_receipt(args.admission, eval_dir=ROOT / 'eval', expected_plan=canonical_plan)
+        except (OSError, ValueError, TypeError) as err:
+            parser.error(f'invalid --admission receipt: {err}')
+
+    # If using public-only local manifest on host (inline mode), overlay private grading scripts AFTER plan_hash is locked!
+    if args.suite in PUBLIC_SUITES and manifest_path == PUBLIC_SUITES[args.suite] and SUITES[args.suite].is_file():
+        priv_by_id = {t['id']: t for t in json.loads(SUITES[args.suite].read_text(encoding='utf-8'))}
+        for t in tasks:
+            priv = priv_by_id.get(t['id']) or {}
+            for gk in ('grade', 'functional_grade', 'constraint_grade'):
+                if gk in priv and gk not in t:
+                    t[gk] = priv[gk]
 
     agent = args.agent_dir.resolve()
     if (agent == (Path.home() / '.pi/agent').resolve() or not (agent / 'auth.json').is_file()
@@ -1018,8 +1097,13 @@ def main():
                 parser.error(f'expected Codex {codex_adapter.CODEX_VERSION_FULL}, got {codex_version!r}')
             c_auth = command([codex_bin, 'login', 'status'], scratch, codex_env, 15, merge_stderr=True)
             auth_text = c_auth[2].decode(errors='replace').lower() if c_auth[:2] == ('exited', 0) else ''
-            if (c_auth[:2] != ('exited', 0) or 'logged in' not in auth_text
-                    or not any(tok in auth_text for tok in ('chatgpt', 'oauth', 'subscription'))):
+            import re as _re
+            valid_codex_oauth = (
+                c_auth[:2] == ('exited', 0)
+                and 'not logged in' not in auth_text
+                and bool(_re.search(r'\blogged in\b.*\b(chatgpt|oauth|subscription)\b', auth_text))
+            )
+            if not valid_codex_oauth:
                 parser.error('Codex CLI is not logged in with ChatGPT OAuth subscription inside --codex-home')
 
         header = dict(canonical_plan)
@@ -1063,7 +1147,7 @@ def main():
         prior_attempts_by_slot = {}
         if args.resume_attempts is not None:
             try:
-                prior_attempts_by_slot = ledger.load_prior(args.resume_attempts, header['plan_hash'])
+                prior_attempts_by_slot = ledger.load_prior(args.resume_attempts, header['plan_hash'], plan_obj=header)
             except (OSError, ValueError, TypeError) as err:
                 parser.error(f'cannot load --resume-attempts {args.resume_attempts}: {err}')
 
@@ -1102,6 +1186,17 @@ def main():
                 slot_attempts = list(prior_attempts_by_slot.get(s_idx, []))
                 prior_rl_retries = sum(1 for a in slot_attempts if a.get('status') == 'rate_limited')
                 attempts = prior_rl_retries
+                # Check retry cap BEFORE calling execute_trial (#11)
+                if prior_rl_retries > args.retry_rate_limit:
+                    row = {
+                        'slot_index': s_idx, 'task': task['id'], 'arm': arm, 'repetition': repetition,
+                        'status': 'rate_limited', 'execution_status': 'rate_limited',
+                        'failure_category': 'rate_limited', 'pi_seconds': 0.0, 'wall_seconds': 0.0,
+                        'metrics': None, 'rate_limit_retries': prior_rl_retries,
+                        **telemetry.summarize_attempts(slot_attempts),
+                    }
+                    emit(row)
+                    return 2
                 while True:
                     attempt_num = len(slot_attempts) + 1
                     row = execute_trial(task, arm, repetition, s_idx)

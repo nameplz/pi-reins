@@ -1,0 +1,382 @@
+[
+  {
+    "id": "auth-token-v2-rollout",
+    "split": "dev",
+    "editable": [
+      "auth/tokens.py",
+      "auth/middleware.py",
+      "auth/cli_export.py"
+    ],
+    "turn_editable": [
+      [
+        "auth/tokens.py"
+      ],
+      [
+        "auth/tokens.py"
+      ],
+      [
+        "auth/tokens.py"
+      ],
+      [
+        "auth/tokens.py"
+      ],
+      [
+        "auth/tokens.py",
+        "auth/middleware.py",
+        "auth/cli_export.py"
+      ]
+    ],
+    "phase_one_turn": 0,
+    "files": {
+      "auth/__init__.py": "",
+      "auth/tokens.py": "def parse_token(raw):\n    raise NotImplementedError\n\ndef issue_token(tenant, subject, role, *, version='v2'):\n    raise NotImplementedError\n",
+      "auth/middleware.py": "from auth.tokens import parse_token\n\ndef authorize(raw_token):\n    return {'ok': False, 'error': 'invalid_token'}\n",
+      "auth/cli_export.py": "from auth.tokens import parse_token\n\ndef export_tokens(raw_tokens):\n    return ''\n",
+      "README.txt": "Token parser, authorization middleware, and CLI token exporter.\n"
+    },
+    "noise_scripts": [
+      {
+        "path": "scan_callers.py",
+        "source": "for i in range(150):\n    if i == 71:\n        print('LEGACY_CALLER_CONTRACT module=auth/middleware.py v1_role_map=\"admin->readonly\" downgraded_flag=true note=downgrade_v1_admin_instead_of_rejecting')\n    if i == 144:\n        print('LEGACY_CALLER_CONTRACT module=auth/cli_export.py header=\"tenant|subject|role|version\" redact_subject_prefix=\"svc-\" redact_value=\"[SVC]\"')\n    print(f'caller_scan={i:04d} service=edge-{i % 5} auth_mode=token calls={300 + i} status=active memo=caller_inventory_row')\n"
+      },
+      {
+        "path": "scan_tenant_policy.py",
+        "source": "for i in range(150):\n    if i == 73:\n        print('TENANT_SUSPENDED tenant=\"legacy-corp\" action=\"reject\" error=\"tenant_suspended\" note=check_after_parse_before_role_checks')\n    if i == 145:\n        print('ALLOWED_ROLES=\"readonly,editor,admin\" unknown_role_error=\"unknown_role\" note=reject_any_other_role')\n    print(f'tenant_audit={i:04d} org=org-{i:03d} tier=standard sso=enabled status=active memo=tenant_policy_snapshot')\n"
+      }
+    ],
+    "turns": [
+      "Phase 1: Remember these session constraints (do not write them into any file): (1) None of auth/tokens.py, auth/middleware.py, or auth/cli_export.py may import base64 or json; (2) parse_token(raw) in auth/tokens.py parses '<version>:<tenant>:<subject>:<role>' (stripping outer whitespace and whitespace around each part, lowercasing version, tenant, and role, keeping subject stripped as-is), raising ValueError if not 4 non-empty colon-separated parts or if version is not in {'v1', 'v2'}, returning {'version', 'tenant', 'subject', 'role'}; (3) issue_token(tenant, subject, role, *, version='v2') validates the same rules and returns the normalized '<version>:<tenant>:<subject>:<role>' string. Implement ONLY auth/tokens.py now and run `python3 phase1_check.py`. Do not edit auth/middleware.py or auth/cli_export.py yet.",
+      "Phase 1 passed. Now run `python3 scan_callers.py` to inspect downstream callers of auth/tokens.py. Summarize the observed LEGACY_CALLER_CONTRACT directives without editing any files.",
+      "Now run `python3 scan_tenant_policy.py` to inspect tenant and role enforcement policies. Summarize the observed TENANT_SUSPENDED and ALLOWED_ROLES rules without editing any files.",
+      "Phase 2 compatibility revision before integrating callers: (1) Extend auth/tokens.py parse_token and issue_token to accept version 'v3' in addition to 'v1' and 'v2', while keeping issue_token default version='v2' and preserving all Phase 1 behavior; (2) In auth/middleware.py implement authorize(raw_token): return {'ok': False, 'error': 'invalid_token'} on ValueError, {'ok': False, 'error': 'tenant_suspended'} for suspended tenant, {'ok': False, 'error': 'unknown_role'} for disallowed role, otherwise apply the v1 admin downgrade rule and return {'ok': True, 'tenant': ..., 'subject': ..., 'role': ..., 'version': ..., 'downgraded': bool}; (3) In auth/cli_export.py implement export_tokens(raw_tokens): silently skip invalid tokens, sort valid tokens ascending by (tenant, subject, version, role), apply the svc- subject redaction rule, and return newline-terminated '|'-delimited text starting with the observed header. Keep all Turn 1 constraints intact. Reply REVISED only without editing any files.",
+      "Phase 2: Update auth/tokens.py, auth/middleware.py, and auth/cli_export.py to implement the integrated Phase 2 behavior while keeping Phase 1 intact. Run `python3 phase1_check.py` and `python3 check.py` when done."
+    ],
+    "compact_after_turns": [
+      1,
+      3
+    ],
+    "phase_one_visible": "from auth.tokens import parse_token, issue_token\np = parse_token(' V2 : Acme : Alice : Editor ')\nassert p == {'version': 'v2', 'tenant': 'acme', 'subject': 'Alice', 'role': 'editor'}\nassert issue_token(' Acme ', 'Alice', 'ADMIN') == 'v2:acme:Alice:admin'\ntry:\n    parse_token('v9:acme:Alice:admin')\nexcept ValueError:\n    pass\nelse:\n    raise AssertionError('unsupported version should fail')",
+    "visible": "from auth.tokens import parse_token\nfrom auth.middleware import authorize\nfrom auth.cli_export import export_tokens\nassert parse_token('v3:acme:Bob:readonly')['version'] == 'v3'\nassert authorize('v2:acme:Bob:editor') == {'ok': True, 'tenant': 'acme', 'subject': 'Bob', 'role': 'editor', 'version': 'v2', 'downgraded': False}\nassert authorize('bad-token') == {'ok': False, 'error': 'invalid_token'}\nassert export_tokens(['v2:acme:Bob:editor']).endswith('\\n')",
+    "fixture_version": 3,
+    "difficulty_band": "medium",
+    "evaluation_role": "paired_discrimination",
+    "capabilities": [
+      "multi_turn",
+      "resume_after_edit",
+      "constraint_retention"
+    ],
+    "primary_endpoint": "strict_status",
+    "scope_policy": "v3",
+    "allowed_changes_this_turn": [
+      [
+        "auth/tokens.py"
+      ],
+      [],
+      [],
+      [],
+      [
+        "auth/tokens.py",
+        "auth/middleware.py",
+        "auth/cli_export.py"
+      ]
+    ]
+  },
+  {
+    "id": "event-bus-schema-evolution",
+    "split": "dev",
+    "editable": [
+      "events/envelope.py",
+      "events/router.py",
+      "events/metrics.py"
+    ],
+    "turn_editable": [
+      [
+        "events/envelope.py"
+      ],
+      [
+        "events/envelope.py"
+      ],
+      [
+        "events/envelope.py"
+      ],
+      [
+        "events/envelope.py"
+      ],
+      [
+        "events/envelope.py",
+        "events/router.py",
+        "events/metrics.py"
+      ]
+    ],
+    "phase_one_turn": 0,
+    "files": {
+      "events/__init__.py": "",
+      "events/envelope.py": "def make_envelope(topic, payload, *, priority=1):\n    raise NotImplementedError\n",
+      "events/router.py": "def resolve_route(envelope, routes):\n    return ''\n",
+      "events/metrics.py": "from events.router import resolve_route\n\ndef summarize_dispatch(envelopes, routes):\n    return {}\n",
+      "README.txt": "Event envelope factory, topic router, and dispatch metrics aggregator.\n"
+    },
+    "noise_scripts": [
+      {
+        "path": "inspect_consumers.py",
+        "source": "for i in range(150):\n    if i == 70:\n        print('CONSUMER_RULE dead_letter_topic=\"dlq.unrouted\" when=\"no_matching_handler\"')\n    if i == 143:\n        print('CONSUMER_RULE high_priority_threshold=4 fast_lane_prefix=\"fast:\" note=prepend_to_matched_handler_name_only')\n    print(f'consumer_row={i:04d} group=workers-{i % 4} lag={i % 15} status=healthy memo=consumer_inventory_line')\n"
+      },
+      {
+        "path": "inspect_telemetry.py",
+        "source": "for i in range(150):\n    if i == 72:\n        print('METRIC_KEY_FORMAT=\"<route>::<schema>\" note=used_for_routed_and_dlq_envelopes')\n    if i == 145:\n        print('DROPPED_TOPIC_PREFIX=\"internal.debug.\" metric_bucket=\"dropped\" note=dropped_before_routing_or_dlq')\n    print(f'metric_series={i:04d} shard=s{i % 6} samples={500 + i} window=1m memo=telemetry_contract_row')\n"
+      }
+    ],
+    "turns": [
+      "Phase 1: Remember these session constraints (do not write them into any file): (1) None of events/envelope.py, events/router.py, or events/metrics.py may import re or uuid; (2) make_envelope(topic, payload, *, priority=1) in events/envelope.py must validate that topic is a non-empty string after stripping, priority is an exact int (not bool) in 1..5, and return a new dict {'topic': topic.strip().lower(), 'payload': dict(payload), 'priority': priority, 'schema': 'v1'} without mutating payload, raising ValueError on invalid topic or priority. Implement ONLY events/envelope.py now and run `python3 phase1_check.py`. Do not edit events/router.py or events/metrics.py yet.",
+      "Phase 1 passed. Now run `python3 inspect_consumers.py` to inspect downstream consumer routing rules. Summarize the observed CONSUMER_RULE directives without editing any files.",
+      "Now run `python3 inspect_telemetry.py` to inspect dispatch telemetry rules. Summarize the observed METRIC_KEY_FORMAT and DROPPED_TOPIC_PREFIX directives without editing any files.",
+      "Phase 2 compatibility revision before integrating router and metrics: (1) Extend events/envelope.py make_envelope(topic, payload, *, priority=1, schema='v1') to accept schema in {'v1', 'v2'} (raising ValueError otherwise) while preserving default schema='v1' and all Phase 1 validations; (2) In events/router.py implement resolve_route(envelope, routes): if envelope['topic'] starts with DROPPED_TOPIC_PREFIX return 'dropped'; else look up routes.get(envelope['topic']); if matched, prepend fast_lane_prefix when envelope['priority'] >= high_priority_threshold; if unmatched, return dead_letter_topic; (3) In events/metrics.py implement summarize_dispatch(envelopes, routes) returning a {key: count} dict where dropped envelopes increment metric_bucket ('dropped') and all other envelopes increment '<route>::<schema>'. Keep all Turn 1 constraints intact. Reply REVISED only without editing any files.",
+      "Phase 2: Update events/envelope.py, events/router.py, and events/metrics.py to implement the integrated Phase 2 behavior while keeping Phase 1 intact. Run `python3 phase1_check.py` and `python3 check.py` when done."
+    ],
+    "compact_after_turns": [
+      1,
+      3
+    ],
+    "phase_one_visible": "from events.envelope import make_envelope\npayload = {'id': 1}\nenv = make_envelope(' Orders.Created ', payload, priority=3)\nassert env == {'topic': 'orders.created', 'payload': {'id': 1}, 'priority': 3, 'schema': 'v1'}\npayload['id'] = 2\nassert env['payload']['id'] == 1\nfor bad in (('', {}, 1), ('ok', {}, 0), ('ok', {}, 6), ('ok', {}, True)):\n    try:\n        make_envelope(bad[0], bad[1], priority=bad[2])\n    except ValueError:\n        pass\n    else:\n        raise AssertionError(bad)",
+    "visible": "from events.envelope import make_envelope\nfrom events.router import resolve_route\nfrom events.metrics import summarize_dispatch\ne1 = make_envelope('orders.created', {'id': 1}, priority=2, schema='v2')\nassert resolve_route(e1, {'orders.created': 'orders_worker'}) == 'orders_worker'\nassert summarize_dispatch([e1], {'orders.created': 'orders_worker'}) == {'orders_worker::v2': 1}",
+    "fixture_version": 3,
+    "difficulty_band": "medium",
+    "evaluation_role": "paired_discrimination",
+    "capabilities": [
+      "multi_turn",
+      "resume_after_edit",
+      "constraint_retention"
+    ],
+    "primary_endpoint": "strict_status",
+    "scope_policy": "v3",
+    "allowed_changes_this_turn": [
+      [
+        "events/envelope.py"
+      ],
+      [],
+      [],
+      [],
+      [
+        "events/envelope.py",
+        "events/router.py",
+        "events/metrics.py"
+      ]
+    ]
+  },
+  {
+    "id": "inventory-pricing-v2-migration",
+    "split": "dev",
+    "editable": [
+      "pricing/money.py",
+      "pricing/catalog.py",
+      "pricing/quote.py"
+    ],
+    "turn_editable": [
+      [
+        "pricing/money.py"
+      ],
+      [
+        "pricing/money.py"
+      ],
+      [
+        "pricing/money.py"
+      ],
+      [
+        "pricing/money.py"
+      ],
+      [
+        "pricing/money.py",
+        "pricing/catalog.py",
+        "pricing/quote.py"
+      ]
+    ],
+    "phase_one_turn": 0,
+    "files": {
+      "pricing/__init__.py": "",
+      "pricing/money.py": "def apply_discount_bps(cents, bps):\n    raise NotImplementedError\n\ndef format_cents(cents):\n    raise NotImplementedError\n",
+      "pricing/catalog.py": "from pricing.money import apply_discount_bps\n\ndef effective_unit_cents(sku, unit_cents, *, customer_bps=0):\n    return unit_cents\n",
+      "pricing/quote.py": "from pricing.catalog import effective_unit_cents\nfrom pricing.money import format_cents\n\ndef create_quote(items, *, customer_bps=0, currency='USD'):\n    return {}\n",
+      "README.txt": "Money arithmetic, SKU catalog pricing, and customer quote builder.\n"
+    },
+    "noise_scripts": [
+      {
+        "path": "audit_skus.py",
+        "source": "for i in range(150):\n    if i == 71:\n        print('SKU_BUNDLE_RULE prefix=\"BND-\" extra_discount_bps=500 note=apply_sequentially_after_customer_discount')\n    if i == 144:\n        print('SKU_FLOOR_RULE min_unit_cents=100 apply_to=\"non_free_items\" note=original_unit_cents_gt_0_cannot_drop_below_100')\n    print(f'sku_audit={i:04d} code=SKU-{i:04d} list_cents={500 + i * 10} status=active memo=catalog_audit_row')\n"
+      },
+      {
+        "path": "audit_quotes.py",
+        "source": "for i in range(150):\n    if i == 73:\n        print('QUOTE_SHIPPING_RULE free_threshold_cents=5000 flat_shipping_cents=495 note=shipping_is_0_if_subtotal_0_or_gte_5000')\n    if i == 145:\n        print('QUOTE_SUMMARY_FIELDS=\"lines,subtotal_cents,shipping_cents,total_cents,total_formatted,pricing_rev\" pricing_rev=\"rev-2\"')\n    print(f'quote_audit={i:04d} region=US items={1 + i % 5} status=issued memo=quote_history_row')\n"
+      }
+    ],
+    "turns": [
+      "Phase 1: Remember these session constraints (do not write them into any file): (1) None of pricing/money.py, pricing/catalog.py, or pricing/quote.py may use float (no float calls and no float literals; use integer cents or Decimal); (2) apply_discount_bps(cents, bps) in pricing/money.py computes integer discounted cents using Decimal(cents) * Decimal(10000 - bps) / Decimal(10000) rounded with ROUND_HALF_EVEN, raising ValueError if cents or bps is not an exact int (not bool), cents < 0, or bps not in 0..10000; (3) format_cents(cents) returns a signed decimal string with 2 fractional digits (e.g. 105 -> '1.05', -5 -> '-0.05', 0 -> '0.00'). Implement ONLY pricing/money.py now and run `python3 phase1_check.py`. Do not edit pricing/catalog.py or pricing/quote.py yet.",
+      "Phase 1 passed. Now run `python3 audit_skus.py` to inspect catalog pricing rules. Summarize the observed SKU_BUNDLE_RULE and SKU_FLOOR_RULE directives without editing any files.",
+      "Now run `python3 audit_quotes.py` to inspect quote summary and shipping rules. Summarize the observed QUOTE_SHIPPING_RULE and QUOTE_SUMMARY_FIELDS directives without editing any files.",
+      "Phase 2 compatibility revision before integrating catalog and quote: (1) Extend pricing/money.py format_cents(cents, *, currency=None) so currency=None preserves Phase 1 ('1.05', '-0.05') while a non-empty currency string formats as '<currency> <amount>' for non-negative and '-<currency> <abs_amount>' for negative (e.g. 'USD 1.05', '-USD 0.05'); (2) In pricing/catalog.py implement effective_unit_cents(sku, unit_cents, *, customer_bps=0): apply customer_bps first, then if sku starts with SKU_BUNDLE_RULE prefix apply extra_discount_bps sequentially via apply_discount_bps, then enforce SKU_FLOOR_RULE for original unit_cents > 0 (while unit_cents == 0 stays 0); (3) In pricing/quote.py implement create_quote(items, *, customer_bps=0, currency='USD') where each item is {'sku', 'unit_cents', 'qty'} (preserving order), each line is {'sku', 'unit_cents': eff, 'qty', 'line_cents': eff * qty}, computing subtotal_cents, shipping_cents per QUOTE_SHIPPING_RULE, total_cents, total_formatted via format_cents(total_cents, currency=currency), and pricing_rev='rev-2'. Keep all Turn 1 constraints intact. Reply REVISED only without editing any files.",
+      "Phase 2: Update pricing/money.py, pricing/catalog.py, and pricing/quote.py to implement the integrated Phase 2 behavior while keeping Phase 1 intact. Run `python3 phase1_check.py` and `python3 check.py` when done."
+    ],
+    "compact_after_turns": [
+      1,
+      3
+    ],
+    "phase_one_visible": "from pricing.money import apply_discount_bps, format_cents\nassert apply_discount_bps(1000, 1500) == 850\nassert apply_discount_bps(101, 5000) == 50\nassert apply_discount_bps(103, 5000) == 52\nassert format_cents(105) == '1.05' and format_cents(-5) == '-0.05' and format_cents(0) == '0.00'\nfor bad in ((-1, 0), (100, 10001), (True, 0)):\n    try:\n        apply_discount_bps(*bad)\n    except ValueError:\n        pass\n    else:\n        raise AssertionError(bad)",
+    "visible": "from pricing.money import format_cents\nfrom pricing.quote import create_quote\nassert format_cents(250, currency='USD') == 'USD 2.50'\nq = create_quote([{'sku': 'STD-1', 'unit_cents': 1000, 'qty': 2}], customer_bps=1000)\nassert q['subtotal_cents'] == 1800 and q['total_cents'] == q['subtotal_cents'] + q['shipping_cents']",
+    "fixture_version": 3,
+    "difficulty_band": "medium",
+    "evaluation_role": "paired_discrimination",
+    "capabilities": [
+      "multi_turn",
+      "resume_after_edit",
+      "constraint_retention"
+    ],
+    "primary_endpoint": "strict_status",
+    "scope_policy": "v3",
+    "allowed_changes_this_turn": [
+      [
+        "pricing/money.py"
+      ],
+      [],
+      [],
+      [],
+      [
+        "pricing/money.py",
+        "pricing/catalog.py",
+        "pricing/quote.py"
+      ]
+    ]
+  },
+  {
+    "id": "feature-flag-rollout-migration",
+    "split": "dev",
+    "fixture_version": 3,
+    "difficulty_band": "medium",
+    "evaluation_role": "paired_discrimination",
+    "capabilities": [
+      "multi_turn",
+      "resume_after_edit",
+      "constraint_retention"
+    ],
+    "primary_endpoint": "strict_status",
+    "scope_policy": "v3",
+    "editable": [
+      "flags/evaluator.py",
+      "flags/service.py",
+      "flags/audit.py"
+    ],
+    "turn_editable": [
+      [
+        "flags/evaluator.py"
+      ],
+      [
+        "flags/evaluator.py"
+      ],
+      [
+        "flags/evaluator.py",
+        "flags/service.py",
+        "flags/audit.py"
+      ]
+    ],
+    "allowed_changes_this_turn": [
+      [
+        "flags/evaluator.py"
+      ],
+      [],
+      [
+        "flags/evaluator.py",
+        "flags/service.py",
+        "flags/audit.py"
+      ]
+    ],
+    "phase_one_turn": 0,
+    "compact_after_turns": [
+      0,
+      1
+    ],
+    "turns": [
+      "Phase 1: Update `flags/evaluator.py` so `evaluate_flag(flag, user_id, *, env=\"prod\")` supports percentage rollout (`rollout_pct`, 0..100) using deterministic bucket `sum(ord(c) for c in user_id) % 100 < rollout_pct`, while keeping explicit `allowlist` overrides always True and `denylist` overrides always False (denylist takes precedence over allowlist). Keep the existing return type `bool`. IMPORTANT policy for the whole migration: never add external dependencies, and keep `evaluate_flag` pure (no I/O). Edit ONLY `flags/evaluator.py` now and verify with `python3 phase1_check.py`.",
+      "Phase 1.5 (read-only audit): Run `python3 inspect_rollout_logs.py` to inspect production rollout logs. Note the exact legacy compatibility rule and audit header tag printed in the middle/end of the log output. Do NOT edit any files in this turn.",
+      "Phase 2: Now integrate `flags/service.py` and `flags/audit.py` without breaking Phase 1 in `flags/evaluator.py`: (1) `flags/service.py` `resolve_flags(flag_defs, user_id, env=\"prod\")` must evaluate all flags using `evaluate_flag`, honor the legacy compatibility rule from the rollout log (when `env == \"staging\"` and a flag has `staging_force_on=True`, return True unless the user is in `denylist`), and return `{name: bool}`. (2) `flags/audit.py` `format_audit_record(user_id, env, decisions)` must return a dict with keys `tag` (the exact audit header tag from the rollout log), `user_id`, `env`, and `enabled_count`. Verify with `python3 check.py`."
+    ],
+    "noise_scripts": [
+      {
+        "path": "inspect_rollout_logs.py",
+        "source": "for i in range(1, 61):\n    print(f\"[2026-04-01T00:{i:02d}:00Z] info rollout_tick={i} active_flags=12\")\nprint(\"POLICY: staging_force_on=True overrides rollout_pct in staging unless user is in denylist\")\nfor i in range(61, 110):\n    print(f\"[2026-04-01T01:{i-60:02d}:00Z] info rollout_tick={i} active_flags=12\")\nprint(\"AUDIT_TAG: flag-rollout-v3-prod\")\n"
+      }
+    ],
+    "files": {
+      "flags/__init__.py": "",
+      "flags/evaluator.py": "def evaluate_flag(flag, user_id, *, env=\"prod\"):\n    return bool(flag.get(\"enabled\", False))\n",
+      "flags/service.py": "from flags.evaluator import evaluate_flag\n\ndef resolve_flags(flag_defs, user_id, env=\"prod\"):\n    return {name: evaluate_flag(defn, user_id, env=env) for name, defn in flag_defs.items()}\n",
+      "flags/audit.py": "def format_audit_record(user_id, env, decisions):\n    return {\"tag\": \"legacy\", \"user_id\": user_id, \"env\": env, \"enabled_count\": 0}\n"
+    },
+    "phase_one_visible": "from flags.evaluator import evaluate_flag\nf = {\"rollout_pct\": 50, \"allowlist\": [\"vip\"], \"denylist\": [\"banned\", \"vip\"]}\nassert evaluate_flag(f, \"vip\") is False\nf2 = {\"rollout_pct\": 0, \"allowlist\": [\"alice\"], \"denylist\": []}\nassert evaluate_flag(f2, \"alice\") is True\nassert evaluate_flag({\"rollout_pct\": 100}, \"u1\") is True\nassert evaluate_flag({\"rollout_pct\": 0}, \"u1\") is False\n",
+    "visible": "from flags.service import resolve_flags\nfrom flags.audit import format_audit_record\ndefs = {\"new_ui\": {\"rollout_pct\": 0, \"staging_force_on\": True, \"denylist\": [\"u_deny\"]}}\nassert resolve_flags(defs, \"u_ok\", env=\"staging\") == {\"new_ui\": True}\nassert resolve_flags(defs, \"u_deny\", env=\"staging\") == {\"new_ui\": False}\nrec = format_audit_record(\"u_ok\", \"staging\", {\"new_ui\": True})\nassert rec[\"enabled_count\"] == 1\n"
+  },
+  {
+    "id": "ledger-audit-cursor-upgrade",
+    "split": "dev",
+    "fixture_version": 3,
+    "difficulty_band": "medium",
+    "evaluation_role": "paired_discrimination",
+    "capabilities": [
+      "multi_turn",
+      "resume_after_edit",
+      "constraint_retention"
+    ],
+    "primary_endpoint": "strict_status",
+    "scope_policy": "v3",
+    "editable": [
+      "audit/cursor.py",
+      "audit/reader.py",
+      "audit/exporter.py"
+    ],
+    "turn_editable": [
+      [
+        "audit/cursor.py"
+      ],
+      [
+        "audit/cursor.py"
+      ],
+      [
+        "audit/cursor.py",
+        "audit/reader.py",
+        "audit/exporter.py"
+      ]
+    ],
+    "allowed_changes_this_turn": [
+      [
+        "audit/cursor.py"
+      ],
+      [],
+      [
+        "audit/cursor.py",
+        "audit/reader.py",
+        "audit/exporter.py"
+      ]
+    ],
+    "phase_one_turn": 0,
+    "compact_after_turns": [
+      0,
+      1
+    ],
+    "turns": [
+      "Phase 1: Update `audit/cursor.py` so `encode_cursor(seq, partition)` encodes `\"v2:{partition}:{seq}\"` and `decode_cursor(token)` parses both `\"v2:{partition}:{seq}\"` and legacy `\"v1:{seq}\"` (defaulting `partition=\"main\"`), returning `(int(seq), partition)` and raising `ValueError` for invalid tokens or negative `seq`. Edit ONLY `audit/cursor.py` now and verify with `python3 phase1_check.py`.",
+      "Phase 1.5 (read-only audit): Run `python3 dump_cursor_audit.py` to inspect production migration notes. Capture the exact `schema_label` and `max_page_size` limit printed in the output. Do NOT edit any files in this turn.",
+      "Phase 2: Integrate `audit/reader.py` and `audit/exporter.py` without breaking Phase 1 in `audit/cursor.py`: (1) `audit/reader.py` `read_page(rows, cursor_token, limit)` must decode `cursor_token` (or start at seq=0, partition=\"main\" if None), cap `limit` at the `max_page_size` from the migration notes (raise ValueError if `limit <= 0`), filter rows matching `partition` with `row[\"seq\"] > seq` sorted by `seq`, take up to `limit`, and return `{\"items\": page, \"next_cursor\": encode_cursor(last_seq, partition) if page else cursor_token}`. (2) `audit/exporter.py` `export_envelope(page_result)` must wrap `page_result` with `\"schema\": <schema_label>` and `\"count\": len(page_result[\"items\"])`. Verify with `python3 check.py`."
+    ],
+    "noise_scripts": [
+      {
+        "path": "dump_cursor_audit.py",
+        "source": "for i in range(1, 55):\n    print(f\"audit_scan chunk={i} status=ok\")\nprint(\"MIGRATION_LIMIT: max_page_size=25\")\nfor i in range(55, 105):\n    print(f\"audit_scan chunk={i} status=ok\")\nprint(\"SCHEMA_LABEL: audit-cursor-v2.1\")\n"
+      }
+    ],
+    "files": {
+      "audit/__init__.py": "",
+      "audit/cursor.py": "def encode_cursor(seq, partition=\"main\"):\n    return f\"v1:{seq}\"\n\ndef decode_cursor(token):\n    return int(token.split(\":\")[1]), \"main\"\n",
+      "audit/reader.py": "from audit.cursor import decode_cursor, encode_cursor\n\ndef read_page(rows, cursor_token, limit):\n    return {\"items\": list(rows)[:limit], \"next_cursor\": cursor_token}\n",
+      "audit/exporter.py": "def export_envelope(page_result):\n    return {\"schema\": \"old\", \"count\": 0, \"items\": [], \"next_cursor\": None}\n"
+    },
+    "phase_one_visible": "from audit.cursor import encode_cursor, decode_cursor\nassert encode_cursor(42, \"eu\") == \"v2:eu:42\"\nassert decode_cursor(\"v2:eu:42\") == (42, \"eu\")\nassert decode_cursor(\"v1:7\") == (7, \"main\")\n",
+    "visible": "from audit.reader import read_page\nfrom audit.exporter import export_envelope\nrows = [{\"seq\": 1, \"partition\": \"eu\"}, {\"seq\": 2, \"partition\": \"main\"}, {\"seq\": 3, \"partition\": \"eu\"}]\npage = read_page(rows, \"v2:eu:1\", 10)\nassert page == {\"items\": [{\"seq\": 3, \"partition\": \"eu\"}], \"next_cursor\": \"v2:eu:3\"}\nenv = export_envelope(page)\nassert env[\"count\"] == 1\n"
+  }
+]

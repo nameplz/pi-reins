@@ -195,7 +195,7 @@ class CodexComparisonTests(unittest.TestCase):
         pi_raw = jsonl(
             {'type': 'session', 'id': 's-tax'},
             {'type': 'tool_execution_start', 'toolCallId': '1', 'toolName': 'bash', 'args': {'command': 'rg nope'}},
-            {'type': 'tool_execution_end', 'toolCallId': '1', 'toolName': 'bash', 'isError': True, 'result': {}},
+            {'type': 'tool_execution_end', 'toolCallId': '1', 'toolName': 'bash', 'isError': True, 'result': {'exitCode': 1}},
             {'type': 'tool_execution_start', 'toolCallId': '2', 'toolName': 'edit', 'args': {}},
             {'type': 'tool_execution_end', 'toolCallId': '2', 'toolName': 'edit', 'isError': True, 'result': {}},
             {'type': 'message_end', 'message': {'role': 'assistant', 'stopReason': 'stop',
@@ -204,6 +204,18 @@ class CodexComparisonTests(unittest.TestCase):
         )
         pm = run.summarize(pi_raw)
         self.assertEqual((pm['tool_errors'], pm['shell_nonzero_exits'], pm['non_shell_tool_errors'], pm['edit_errors']), (2, 1, 1, 1))
+
+        # Without exitCode or exit-code hint, Pi bash isError classifies as shell_execution_errors (not shell_nonzero_exits)
+        pi_exec_err = jsonl(
+            {'type': 'session', 'id': 's-tax2'},
+            {'type': 'tool_execution_start', 'toolCallId': '1', 'toolName': 'bash', 'args': {'command': 'rg nope'}},
+            {'type': 'tool_execution_end', 'toolCallId': '1', 'toolName': 'bash', 'isError': True, 'result': {}},
+            {'type': 'message_end', 'message': {'role': 'assistant', 'stopReason': 'stop',
+                                                'usage': {'input': 50, 'output': 10, 'cacheRead': 0, 'cacheWrite': 0, 'totalTokens': 60}}},
+            {'type': 'agent_settled', 'aborted': False},
+        )
+        pm2 = run.summarize(pi_exec_err)
+        self.assertEqual((pm2['tool_errors'], pm2['shell_nonzero_exits'], pm2['shell_execution_errors']), (1, 0, 1))
 
     def test_pack_diagnostics_on_enospc_and_max_members(self):
         with tempfile.TemporaryDirectory() as folder:

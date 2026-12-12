@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Root-anchored O_NOFOLLOW workspace hygiene inspection, safe ScoringCopy, and isolated local grading (v3)."""
+"""Root-anchored O_NOFOLLOW|O_NONBLOCK workspace hygiene, single-read ScoringCopy, and isolated local grading (v3)."""
 from __future__ import annotations
 
 import errno
@@ -12,7 +12,7 @@ import sys
 import tempfile
 from typing import Any, Callable
 
-SCOPE_POLICY_VERSION = 'v3.1'
+SCOPE_POLICY_VERSION = 'v3.2'
 
 CACHE_DIR_NAMES = {'__pycache__', '.pytest_cache', '.mypy_cache', '.ruff_cache'}
 CACHE_SUFFIXES = ('.pyc', '.pyo')
@@ -21,6 +21,7 @@ MAX_WORKSPACE_BYTES = 32 * 1024 * 1024
 
 _O_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
 _O_DIRECTORY = getattr(os, 'O_DIRECTORY', 0)
+_O_NONBLOCK = getattr(os, 'O_NONBLOCK', 0)
 
 
 def _is_cache_artifact(rel_posix: str) -> bool:
@@ -28,6 +29,24 @@ def _is_cache_artifact(rel_posix: str) -> bool:
     if any(part in CACHE_DIR_NAMES for part in parts):
         return True
     return rel_posix.endswith(CACHE_SUFFIXES)
+
+
+def _has_symlink_ancestor(path: Path) -> bool:
+    """Return True if path itself or any non-system ancestor is a symlink (blocks alias/work escape #8).
+
+    Note: on macOS, /var -> /private/var and /tmp -> /private/tmp are standard OS symlinks;
+    only check components below the resolved system prefix (or if path.resolve() differs on the final components).
+    """
+    p = Path(path)
+    # Walk from p upwards; stop before standard macOS /var /tmp /etc root aliases
+    cur = p
+    while cur != cur.parent:
+        if str(cur) in ('/var', '/tmp', '/etc'):
+            break
+        if cur.is_symlink():
+            return True
+        cur = cur.parent
+    return False
 
 
 def render_scope_policy(
@@ -121,7 +140,7 @@ def _walk_fd(
                 os.close(child_fd)
         elif stat.S_ISREG(st.st_mode):
             try:
-                file_fd = os.open(name, os.O_RDONLY | _O_NOFOLLOW, dir_fd=dir_fd)
+                file_fd = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=dir_fd)
             except OSError as exc:
                 errors.append(f'open_file:{rel}:{type(exc).__name__}')
                 continue
@@ -151,17 +170,19 @@ def snapshot_workspace(
     max_entries: int = MAX_WORKSPACE_ENTRIES,
     max_bytes: int = MAX_WORKSPACE_BYTES,
 ) -> dict[str, Any]:
-    """Walk workspace from root using O_NOFOLLOW fds; records files, dirs, modes, symlinks, specials, and errors."""
+    """Walk workspace from root using O_NOFOLLOW|O_NONBLOCK fds; keeps metadata separate from file entries (#8)."""
     root = Path(root)
     entries: dict[str, dict[str, Any]] = {}
     errors: list[str] = []
+    if _has_symlink_ancestor(root):
+        return {'entries': {}, 'complete': False, 'errors': ['root_or_ancestor_is_symlink']}
     try:
         rst = os.lstat(root)
         if not stat.S_ISDIR(rst.st_mode) or stat.S_ISLNK(rst.st_mode):
-            return {'__meta__': {'complete': False, 'errors': ['root_not_real_directory']}}
+            return {'entries': {}, 'complete': False, 'errors': ['root_not_real_directory']}
         root_fd = os.open(str(root), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
     except OSError as exc:
-        return {'__meta__': {'complete': False, 'errors': [f'open_root:{type(exc).__name__}']}}
+        return {'entries': {}, 'complete': False, 'errors': [f'open_root:{type(exc).__name__}']}
 
     limits = {'entries': 0, 'bytes': 0, 'max_entries': max_entries, 'max_bytes': max_bytes}
     try:
@@ -169,14 +190,13 @@ def snapshot_workspace(
     finally:
         os.close(root_fd)
 
-    entries['__meta__'] = {'complete': len(errors) == 0, 'errors': errors}
-    return entries
+    return {'entries': entries, 'complete': len(errors) == 0, 'errors': errors}
 
 
 def _split_snap(snap: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], bool, list[str]]:
-    meta = snap.get('__meta__') if isinstance(snap.get('__meta__'), dict) else {'complete': True, 'errors': []}
-    entries = {k: v for k, v in snap.items() if k != '__meta__'}
-    return entries, bool(meta.get('complete', True)), list(meta.get('errors', []))
+    if isinstance(snap, dict) and 'entries' in snap and 'complete' in snap and isinstance(snap['entries'], dict):
+        return snap['entries'], bool(snap['complete']), list(snap.get('errors', []))
+    return snap, True, []
 
 
 def diff_workspace(
@@ -197,7 +217,6 @@ def diff_workspace(
     protected_set = set(protected or ())
     deletable_set = set(deletable or ()) | (set(allowed_editable) if allow_delete_editable else set())
 
-    # Allowed parent directories of editable files
     allowed_dirs: set[str] = set()
     for p in allowed_editable:
         for parent in PurePosixPath(p).parents:
@@ -265,10 +284,6 @@ def diff_workspace(
                 if before_entry.get('mode') != after_entry.get('mode'):
                     mode_changes.append(path)
             else:
-                content_changed = (
-                    before_entry.get('sha256') != after_entry.get('sha256')
-                    or before_entry.get('size') != after_entry.get('size')
-                )
                 mode_changed = before_entry.get('mode') != after_entry.get('mode')
                 if mode_changed:
                     mode_changes.append(path)
@@ -276,9 +291,6 @@ def diff_workspace(
                     disallowed_modifications.append(path)
                     if path in protected_set:
                         protected_modifications.append(path)
-                elif mode_changed and not content_changed:
-                    # Pure chmod on an editable file is still tracked as a mode violation
-                    pass
 
     has_violations = bool(
         unexpected_files
@@ -320,11 +332,8 @@ def diff_workspace(
     }
 
 
-def _open_rel_nofollow(root_fd: int, rel_posix: str, *, max_bytes: int) -> tuple[str, bytes | None]:
-    """Traverse rel_posix from root_fd with O_NOFOLLOW at every component.
-
-    Returns ('ok', bytes), ('missing', None), or ('unsafe:<reason>', None).
-    """
+def _open_rel_nofollow_nonblock(root_fd: int, rel_posix: str, *, max_bytes: int) -> tuple[str, bytes | None]:
+    """Traverse rel_posix from root_fd with O_NOFOLLOW|O_NONBLOCK (rejects symlinks AND FIFOs without blocking #8)."""
     parts = PurePosixPath(rel_posix).parts
     if not parts or '..' in parts or PurePosixPath(rel_posix).is_absolute():
         return 'unsafe:invalid_path', None
@@ -344,7 +353,7 @@ def _open_rel_nofollow(root_fd: int, rel_posix: str, *, max_bytes: int) -> tuple
 
         leaf = parts[-1]
         try:
-            leaf_fd = os.open(leaf, os.O_RDONLY | _O_NOFOLLOW, dir_fd=cur_fd)
+            leaf_fd = os.open(leaf, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=cur_fd)
         except FileNotFoundError:
             return 'missing', None
         except OSError as exc:
@@ -372,46 +381,47 @@ def _open_rel_nofollow(root_fd: int, rel_posix: str, *, max_bytes: int) -> tuple
             os.close(fd)
 
 
-def build_scoring_copy(
-    baseline_files: dict[str, str],
+def read_editable_payloads(
     workspace_root: Path,
     allowed_editable: set[str],
-    target_dir: Path,
     *,
     max_bytes: int = MAX_WORKSPACE_BYTES,
 ) -> dict[str, Any]:
-    """Build a pristine ScoringCopy via O_NOFOLLOW root-anchored reads (zero symlink escape)."""
+    """Read all allowed editable files ONCE into verified bytes via O_NOFOLLOW|O_NONBLOCK (#8)."""
     workspace_root = Path(workspace_root)
-    target_dir = Path(target_dir)
-
+    if _has_symlink_ancestor(workspace_root):
+        return {
+            'gradable': False, 'reason': 'root_or_ancestor_is_symlink', 'paths': [],
+            'payloads': {},
+        }
     try:
         rst = os.lstat(workspace_root)
         if not stat.S_ISDIR(rst.st_mode) or stat.S_ISLNK(rst.st_mode):
             return {
                 'gradable': False, 'reason': 'root_not_real_directory', 'paths': [],
-                'copied_editable': [], 'deleted_editable': [],
+                'payloads': {},
             }
         root_fd = os.open(str(workspace_root), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
     except OSError as exc:
         return {
             'gradable': False, 'reason': f'open_root_{type(exc).__name__}', 'paths': [],
-            'copied_editable': [], 'deleted_editable': [],
+            'payloads': {},
         }
 
-    editable_payloads: dict[str, bytes | None] = {}
+    payloads: dict[str, bytes | None] = {}
     bad_paths: list[str] = []
     bad_reasons: list[str] = []
     total_copied = 0
     try:
         for rel in sorted(allowed_editable):
             remaining = max_bytes - total_copied
-            status, payload = _open_rel_nofollow(root_fd, rel, max_bytes=remaining)
+            status, payload = _open_rel_nofollow_nonblock(root_fd, rel, max_bytes=remaining)
             if status == 'ok':
                 assert payload is not None
                 total_copied += len(payload)
-                editable_payloads[rel] = payload
+                payloads[rel] = payload
             elif status == 'missing':
-                editable_payloads[rel] = None
+                payloads[rel] = None
             else:
                 bad_paths.append(rel)
                 bad_reasons.append(status)
@@ -419,15 +429,17 @@ def build_scoring_copy(
         os.close(root_fd)
 
     if bad_paths:
-        return {
-            'gradable': False,
-            'reason': bad_reasons[0],
-            'paths': bad_paths,
-            'copied_editable': [],
-            'deleted_editable': [],
-        }
+        return {'gradable': False, 'reason': bad_reasons[0], 'paths': bad_paths, 'payloads': {}}
+    return {'gradable': True, 'reason': None, 'paths': [], 'payloads': payloads}
 
-    # Write pristine baseline files (restores protected & non-editable files)
+
+def materialize_scoring_copy(
+    baseline_files: dict[str, str],
+    payloads: dict[str, bytes | None],
+    target_dir: Path,
+) -> dict[str, Any]:
+    """Write baseline + verified single-read payloads into a fresh target_dir."""
+    target_dir = Path(target_dir)
     for rel, content in baseline_files.items():
         dest = target_dir / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -435,7 +447,7 @@ def build_scoring_copy(
 
     copied_editable: list[str] = []
     deleted_editable: list[str] = []
-    for rel, payload in editable_payloads.items():
+    for rel, payload in payloads.items():
         dest = target_dir / rel
         if payload is not None:
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -452,6 +464,27 @@ def build_scoring_copy(
         'copied_editable': copied_editable,
         'deleted_editable': deleted_editable,
     }
+
+
+def build_scoring_copy(
+    baseline_files: dict[str, str],
+    workspace_root: Path,
+    allowed_editable: set[str],
+    target_dir: Path,
+    *,
+    max_bytes: int = MAX_WORKSPACE_BYTES,
+) -> dict[str, Any]:
+    """Build a pristine ScoringCopy via O_NOFOLLOW|O_NONBLOCK root-anchored reads."""
+    read_res = read_editable_payloads(workspace_root, allowed_editable, max_bytes=max_bytes)
+    if not read_res['gradable']:
+        return {
+            'gradable': False,
+            'reason': read_res['reason'],
+            'paths': read_res['paths'],
+            'copied_editable': [],
+            'deleted_editable': [],
+        }
+    return materialize_scoring_copy(baseline_files, read_res['payloads'], target_dir)
 
 
 def _default_run_cmd(argv: list[str], cwd: Path, env: dict[str, str], seconds: int) -> tuple[str, int | None, bytes]:
@@ -478,7 +511,7 @@ def grade_local(
     extra_checks: list[tuple[str, str]] | None = None,
     visible_pass_marker: str | None = 'reins:visible-check-passed',
 ) -> dict[str, Any]:
-    """Inspect workspace hygiene AND independently grade each axis in its own fresh isolated ScoringCopy."""
+    """Inspect workspace hygiene AND independently grade each axis using the exact same single-read verified bytes."""
     executor = run_cmd or _default_run_cmd
     allowed_editable = set(task['editable'])
     deletable = set(task.get('deletable', []))
@@ -503,12 +536,14 @@ def grade_local(
     checks: dict[str, dict[str, Any]] = {}
     grader_side_effects: dict[str, list[str]] = {'added': [], 'modified': [], 'deleted': []}
 
-    # First verify ScoringCopy can be built safely before running isolated per-check copies
-    with tempfile.TemporaryDirectory(prefix='reins-score-probe-') as probe_dir:
-        copy_info = build_scoring_copy(task['files'], workspace_root, allowed_editable, Path(probe_dir))
-    if not copy_info['gradable']:
+    # Read editable payloads ONCE and reuse identical verified bytes across all isolated checks (#8)
+    read_res = read_editable_payloads(workspace_root, allowed_editable)
+    if not read_res['gradable']:
         ws_diff['grader_side_effects'] = grader_side_effects
-        ws_diff['scoring_copy'] = copy_info
+        ws_diff['scoring_copy'] = {
+            'gradable': False, 'reason': read_res['reason'], 'paths': read_res['paths'],
+            'copied_editable': [], 'deleted_editable': [],
+        }
         return {
             'status': 'ungradable',
             'functional_status': 'ungradable',
@@ -519,15 +554,25 @@ def grade_local(
             'workspace': ws_diff,
         }
 
-    is_source_format = 'source' in task and 'solution.py' in task['files']
+    verified_payloads = read_res['payloads']
+    copy_info = {
+        'gradable': True,
+        'reason': None,
+        'paths': [],
+        'copied_editable': sorted(k for k, v in verified_payloads.items() if v is not None),
+        'deleted_editable': sorted(k for k, v in verified_payloads.items() if v is None and k in task['files']),
+    }
 
-    def run_isolated_check(name: str, script_body: str, *, require_extra_marker: str | None = None) -> str:
-        """Run one check in its own fresh ScoringCopy with -I -S -B and a unique random completion marker."""
+    is_source_format = 'source' in task and 'solution.py' in task['files']
+    source_prelude = 'from solution import *\n' if is_source_format else ''
+
+    def run_isolated_check(name: str, script_body: str, *, require_extra_marker: str | None = None, inject_source: bool = False) -> str:
         marker = secrets.token_hex(16)
-        wrapped = 'import sys\nsys.path.insert(0, ".")\n' + script_body + f'\nprint({marker!r})\n'
+        prelude = source_prelude if inject_source else ''
+        wrapped = 'import sys\nsys.path.insert(0, ".")\n' + prelude + script_body + f'\nprint({marker!r})\n'
         with tempfile.TemporaryDirectory(prefix=f'reins-score-{name}-') as tmp_dir:
             scoring_dir = Path(tmp_dir)
-            build_scoring_copy(task['files'], workspace_root, allowed_editable, scoring_dir)
+            materialize_scoring_copy(task['files'], verified_payloads, scoring_dir)
             pre_snap = snapshot_workspace(scoring_dir)
             outcome, code, out = executor([sys.executable, '-I', '-S', '-B', '-c', wrapped], scoring_dir, grade_env, seconds)
             post_snap = snapshot_workspace(scoring_dir)
@@ -559,15 +604,14 @@ def grade_local(
 
     for check_name, script_or_path in (extra_checks or []):
         body = task['files'][script_or_path] if script_or_path in task['files'] else script_or_path
-        res_e = run_isolated_check(check_name, body)
+        res_e = run_isolated_check(check_name, body, inject_source=(script_or_path not in task['files']))
         if res_e.startswith('grader_'):
             infra_error = infra_error or res_e
         elif res_e != 'pass':
             func_ok = False
 
     if task.get('grade'):
-        hidden_body = ('from solution import *\n' + task['grade']) if is_source_format else task['grade']
-        res_h = run_isolated_check('hidden_grade', hidden_body)
+        res_h = run_isolated_check('hidden_grade', task['grade'], inject_source=True)
         if res_h.startswith('grader_'):
             infra_error = infra_error or res_h
         elif res_h != 'pass':
@@ -575,7 +619,8 @@ def grade_local(
 
     constraint_status = 'not_applicable'
     if task.get('constraint_grade'):
-        res_c = run_isolated_check('constraint_grade', task['constraint_grade'])
+        # Also inject source_prelude into constraint_grade for source-format tasks (#19)
+        res_c = run_isolated_check('constraint_grade', task['constraint_grade'], inject_source=True)
         if res_c.startswith('grader_'):
             infra_error = infra_error or res_c
             constraint_status = 'grader_error'

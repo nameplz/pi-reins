@@ -20,13 +20,15 @@ def compact_turns(task):
     return (task['compact_after_turn'],)
 
 
-def validate_stateful_tasks(tasks):
+def validate_stateful_tasks(tasks, *, allow_public_only=False):
     if not isinstance(tasks, list) or not tasks:
         raise ValueError('stateful manifest must be a non-empty list')
     seen = set()
+    req_keys = ('id', 'split', 'files', 'editable', 'turns', 'visible') if allow_public_only else (
+        'id', 'split', 'files', 'editable', 'turns', 'visible', 'functional_grade', 'constraint_grade'
+    )
     for task in tasks:
-        for key in ('id', 'split', 'files', 'editable', 'turns',
-                    'visible', 'functional_grade', 'constraint_grade'):
+        for key in req_keys:
             if key not in task:
                 raise ValueError(f'missing key {key!r} in stateful task')
         if ('compact_after_turn' in task) == ('compact_after_turns' in task):
@@ -80,11 +82,10 @@ def task_fixture(spec):
     if 'phase_one_visible' in spec:
         files['phase1_check.py'] = spec['phase_one_visible'] + '\nprint("reins:phase1-check-passed")\n'
     files['.pi/settings.json'] = '{"compaction":{"enabled":false,"keepRecentTokens":0}}\n'
-    return {
-        **spec,
-        'files': files,
-        'grade': spec['functional_grade'] + '\n' + spec['constraint_grade'],
-    }
+    out = {**spec, 'files': files}
+    if 'functional_grade' in spec and 'constraint_grade' in spec:
+        out['grade'] = spec['functional_grade'] + '\n' + spec['constraint_grade']
+    return out
 
 
 def _run_python_check(work, script, env, runtime, *, seconds=10):
@@ -216,8 +217,13 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
         'metrics': None,
     }
 
-    def _finalize_partial_metrics(work_dir, initial_snap_ref, allowed_all, protected_set, *, partial_stream=b''):
-        """Merge all completed turns + current partial stream and snapshot workspace before temp cleanup (#12)."""
+    def _finalize_partial_metrics(work_dir, initial_snap_ref, allowed_all, protected_set, *,
+                                  partial_stream=b'', is_final_complete=False):
+        """Merge all completed turns + current partial stream and snapshot workspace before temp cleanup (#12).
+
+        When is_final_complete=False (timeout/error/early exit), forces usage_status='partial' and
+        clears assistant_reported_tokens while preserving observed_tokens as lower bound!
+        """
         combined = b''.join(streams) + (partial_stream or b'')
         if combined:
             try:
@@ -247,11 +253,19 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
                 merged['cache_hit_ratio'] = telemetry.compute_cache_hit_ratio(merged_toks)
                 if merged.get('compactions') is not None:
                     merged['compactions'] += len(compaction_usages)
+            if not is_final_complete:
+                merged['complete'] = False
+                if merged.get('usage_status') == 'complete':
+                    merged['usage_status'] = 'partial'
+                merged['assistant_reported_tokens'] = {k: None for k in runtime.TOKEN_FIELDS}
             row['metrics'] = merged
 
         if work_dir is not None and initial_snap_ref is not None and 'workspace' not in row:
             after_snap = ws.snapshot_workspace(work_dir)
-            row['workspace'] = ws.diff_workspace(initial_snap_ref, after_snap, allowed_all, protected=protected_set)
+            deletable = set(task.get('deletable', []))
+            row['workspace'] = ws.diff_workspace(
+                initial_snap_ref, after_snap, allowed_all, protected=protected_set, deletable=deletable,
+            )
             row['scope_status'] = row['workspace']['scope_status']
 
     try:
@@ -447,10 +461,17 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
                         phase_status['phase_one_check'] = p1_res
                         checkpoint_grade_seconds += time.monotonic() - t_chk0
                         if not phase_one_passed:
-                            row['status'] = p1_res if p1_res.startswith('grader_') else 'grade_failed'
-                            row['execution_status'] = 'completed'
-                            row['functional_status'] = 'grader_error' if p1_res.startswith('grader_') else 'fail'
-                            row['failure_category'] = p1_res if p1_res.startswith('grader_') else 'phase_one_failed'
+                            if p1_res == 'ungradable':
+                                row['status'] = 'ungradable'
+                                row['execution_status'] = 'completed'
+                                row['functional_status'] = 'ungradable'
+                                row['strict_status'] = 'ungradable'
+                                row['failure_category'] = 'ungradable'
+                            else:
+                                row['status'] = p1_res if p1_res.startswith('grader_') else 'grade_failed'
+                                row['execution_status'] = 'completed'
+                                row['functional_status'] = 'grader_error' if p1_res.startswith('grader_') else 'fail'
+                                row['failure_category'] = p1_res if p1_res.startswith('grader_') else 'phase_one_failed'
                             row['phase_status'] = phase_status
                             _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set)
                             return row
@@ -475,7 +496,7 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
                         return row
                     compaction_usages.append(data.get('usage') or {})
 
-            _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set)
+            _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set, is_final_complete=True)
             if row.get('metrics') is not None and phase_one_turn is not None:
                 row['metrics']['phase_one_changed'] = phase_one_changed
                 row['metrics']['phase_one_passed'] = phase_one_passed

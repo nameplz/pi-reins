@@ -12,6 +12,21 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import plan as plan_mod
 
 
+def _expand_input_paths(input_paths: list[Path]) -> list[Path]:
+    """Expand any directory arguments in --inputs/--parts deterministically to sorted *.jsonl files (#29)."""
+    expanded: list[Path] = []
+    for p in input_paths:
+        path = Path(p)
+        if path.is_dir():
+            found = sorted(f for f in path.glob('*.jsonl') if f.is_file() and not f.is_symlink())
+            if not found:
+                raise ValueError(f'no .jsonl shard files found in directory: {path}')
+            expanded.extend(found)
+        else:
+            expanded.append(path)
+    return expanded
+
+
 def merge_runs(
     plan_obj: dict[str, Any],
     input_paths: list[Path],
@@ -22,13 +37,16 @@ def merge_runs(
     attempts_paths: list[Path] | None = None,
     attempts_output: Path | None = None,
 ) -> dict[str, Any]:
-    """Validate and merge shard JSONL files into a single canonical-order JSONL."""
+    """Validate and merge shard JSONL files into a single canonical-order JSONL (atomic publish)."""
+    import os
+    import tempfile
     plan_mod.validate_plan(plan_obj)
     if not input_paths:
         raise ValueError('at least one input JSONL file is required')
+    resolved_inputs = _expand_input_paths(input_paths)
 
     rows_by_slot: dict[int, dict[str, Any]] = {}
-    for path in input_paths:
+    for path in resolved_inputs:
         raw_bytes = Path(path).read_bytes()
         if raw_bytes and not raw_bytes.endswith(b'\n'):
             raise ValueError(f'truncated final line (missing trailing LF) in {path}')
@@ -66,23 +84,18 @@ def merge_runs(
 
     merged_header = dict(plan_obj)
     merged_header['type'] = 'experiment'
-    merged_header['merged_from'] = [str(p) for p in input_paths]
+    merged_header['merged_from'] = [str(p) for p in resolved_inputs]
     merged_header['complete'] = len(missing_slots) == 0
     merged_header['missing_slots'] = missing_slots
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open('w', encoding='utf-8') as out:
-        out.write(json.dumps(merged_header, allow_nan=False) + '\n')
-        for idx in range(expected_total):
-            if idx in rows_by_slot:
-                out.write(json.dumps(rows_by_slot[idx], allow_nan=False) + '\n')
-
+    # Validate attempts BEFORE publishing merged output atomically (#11)
+    all_attempts: list[dict[str, Any]] = []
     merged_attempts = 0
     if attempts_paths:
-        all_attempts: list[dict[str, Any]] = []
         seen_attempt_keys: set[tuple[int, int]] = set()
         attempts_by_slot: dict[int, list[int]] = {}
-        for ap in attempts_paths:
+        for ap in _expand_input_paths(attempts_paths):
             ap_path = Path(ap)
             if not ap_path.is_file() or ap_path.is_symlink():
                 raise ValueError(f'attempt ledger file missing or invalid: {ap_path}')
@@ -106,18 +119,43 @@ def merge_runs(
                 seen_attempt_keys.add((s_idx, att_num))
                 attempts_by_slot.setdefault(s_idx, []).append(att_num)
                 all_attempts.append(rec)
-        # Validate contiguous 1..K attempt numbering per slot
         for s_idx, nums in attempts_by_slot.items():
             ordered = sorted(nums)
             if ordered != list(range(1, len(ordered) + 1)):
                 raise ValueError(f'non-contiguous attempt numbers for slot {s_idx}: {ordered!r}')
         all_attempts.sort(key=lambda r: (r['slot_index'], r['attempt']))
-        if attempts_output is not None:
-            attempts_output.parent.mkdir(parents=True, exist_ok=True)
-            with attempts_output.open('w', encoding='utf-8') as aout:
+        merged_attempts = len(all_attempts)
+
+    # Atomic publish of merged JSONL
+    fd, tmp_out = tempfile.mkstemp(prefix='.merge-', suffix='.jsonl', dir=output_path.parent)
+    tmp_path = Path(tmp_out)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as out:
+            out.write(json.dumps(merged_header, allow_nan=False) + '\n')
+            for idx in range(expected_total):
+                if idx in rows_by_slot:
+                    out.write(json.dumps(rows_by_slot[idx], allow_nan=False) + '\n')
+            out.flush()
+            os.fsync(out.fileno())
+        tmp_path.replace(output_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    if attempts_paths and attempts_output is not None:
+        attempts_output.parent.mkdir(parents=True, exist_ok=True)
+        afd, atmp = tempfile.mkstemp(prefix='.merge-att-', suffix='.jsonl', dir=attempts_output.parent)
+        atmp_path = Path(atmp)
+        try:
+            with os.fdopen(afd, 'w', encoding='utf-8') as aout:
                 for rec in all_attempts:
                     aout.write(json.dumps(rec, allow_nan=False) + '\n')
-        merged_attempts = len(all_attempts)
+                aout.flush()
+                os.fsync(aout.fileno())
+            atmp_path.replace(attempts_output)
+        except BaseException:
+            atmp_path.unlink(missing_ok=True)
+            raise
 
     return {
         'plan_hash': plan_obj['plan_hash'],

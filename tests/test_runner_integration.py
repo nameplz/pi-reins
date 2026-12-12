@@ -72,7 +72,8 @@ class RunnerIntegrationTests(unittest.TestCase):
         self.assertNotIn('eval/swebench_contracts.py', copied_sources)
         self.assertNotIn('eval/swebench_contracts.py', allowed)
         self.assertNotIn('eval/external_grade.py', copied_sources)
-        self.assertIn('HIDDEN = {\'grade\'', dockerfile)
+        self.assertNotIn('eval/medium_dev.json', copied_sources)
+        self.assertIn('eval/public/medium_dev.json', copied_sources)
         self.assertIn('target: runner', compose)
         self.assertIn('size=512m', compose)
         self.assertIn('profiles: [project]', compose)
@@ -149,13 +150,26 @@ for e in events:
     print(json.dumps(e))
 ''')
 
-            # 1. Create canonical plan with --plan-only
+            # 1. Create synthetic pure-Dev manifest (NEVER opens mixed tasks.json! #2)
+            synth_manifest = root / 'synth_dev.json'
+            synth_manifest.write_text(json.dumps([
+                {
+                    'id': 'synth-add',
+                    'split': 'dev',
+                    'source': 'def add(a, b):\n    return a - b\n',
+                    'prompt': 'Fix add(a, b) in solution.py to return a + b.',
+                    'visible': 'assert add(2, 3) == 5\n',
+                    'grade': 'assert add(10, 20) == 30\n',
+                },
+            ]), encoding='utf-8')
+
             plan_path = root / 'plan.json'
             proc_plan = subprocess.run([
                 sys.executable, str(ROOT / 'eval/run.py'),
                 '--model', 'openai-codex/gpt-6.2-sol',
                 '--thinking', 'medium',
                 '--suite', 'smoke',
+                '--manifest', str(synth_manifest),
                 '--split', 'dev',
                 '--repeats', '1',
                 '--candidate', 'codex',
@@ -169,12 +183,15 @@ for e in events:
             receipt_path = _make_valid_admission_receipt(root / 'admission.json', plan_obj=plan_obj)
 
             # 2. Execute shard 0 using ONLY --plan (restoring model/thinking/suite/repeats/candidate! #29)
-            part1 = root / 'part1.jsonl'
+            parts_dir = root / 'parts'
+            parts_dir.mkdir()
+            part1 = parts_dir / 'part1.jsonl'
             att1 = root / 'att1.jsonl'
             r1 = subprocess.run([
                 sys.executable, str(ROOT / 'eval/run.py'),
                 '--pi', str(fake_pi), '--codex', str(fake_codex),
                 '--agent-dir', str(agent_dir), '--codex-home', str(codex_home),
+                '--manifest', str(synth_manifest),
                 '--plan', str(plan_path), '--admission', str(receipt_path),
                 '--slot-index', '0', '--output', str(part1), '--attempts-output', str(att1),
                 '--confirm-isolated-and-authorized',
@@ -182,39 +199,44 @@ for e in events:
             self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
 
             # 3. Execute remaining slots via shard 2
-            part2 = root / 'part2.jsonl'
+            part2 = parts_dir / 'part2.jsonl'
             att2 = root / 'att2.jsonl'
             rest_spec = f'1-{total_slots - 1}' if total_slots > 2 else '1'
             r2 = subprocess.run([
                 sys.executable, str(ROOT / 'eval/run.py'),
                 '--pi', str(fake_pi), '--codex', str(fake_codex),
                 '--agent-dir', str(agent_dir), '--codex-home', str(codex_home),
+                '--manifest', str(synth_manifest),
                 '--plan', str(plan_path), '--admission', str(receipt_path),
                 '--slot-index', rest_spec, '--output', str(part2), '--attempts-output', str(att2),
                 '--confirm-isolated-and-authorized',
             ], capture_output=True, text=True, check=False)
             self.assertEqual(r2.returncode, 0, r2.stderr + r2.stdout)
 
-            # 4. Merge shards via merge_runs (--parts alias check!)
+            # 4. Merge shards via --parts directory expansion (#29)
             merged = root / 'merged.jsonl'
             merged_att = root / 'merged_attempts.jsonl'
             summary = merge_runs.merge_runs(
-                plan_obj, [part1, part2], merged,
+                plan_obj, [parts_dir], merged,
                 attempts_paths=[att1, att2], attempts_output=merged_att,
             )
             self.assertTrue(summary['complete'])
             self.assertEqual(summary['merged_slots'], total_slots)
 
-            # 5. Verify exact stub invocation count == total_slots (no duplicate/unintended calls!)
+            # 5. Verify exact stub invocation count == total_slots and actual functional pass!
             calls = call_log.read_text(encoding='utf-8').splitlines()
             self.assertEqual(len(calls), total_slots)
 
-            # 6. Verify v3 report with allow_legacy=False, real verified_passes, and Decimal costs
             records = [json.loads(line) for line in merged.read_text(encoding='utf-8').splitlines() if line.strip()]
+            for data_row in records[1:]:
+                self.assertEqual(data_row['functional_status'], 'pass')
+                self.assertEqual(data_row['strict_status'], 'pass')
             att_records = [json.loads(line) for line in merged_att.read_text(encoding='utf-8').splitlines() if line.strip()]
             rep_data = rep.report(records, attempts=att_records, allow_legacy=False)
             self.assertEqual(rep_data['decision'], 'head_to_head_comparison_complete')
             self.assertFalse(rep_data['legacy_mode'])
+            self.assertEqual(rep_data['arms']['stock']['functional_pass_rate'], 1.0)
+            self.assertEqual(rep_data['arms']['codex']['functional_pass_rate'], 1.0)
             self.assertIsNotNone(rep_data['arms']['stock']['api_equivalent_cost_usd'])
             self.assertIsNotNone(rep_data['arms']['codex']['api_equivalent_cost_usd'])
 

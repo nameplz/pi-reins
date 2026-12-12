@@ -87,6 +87,7 @@ class _ReinsPytestCollector:
             'skipped': self.skipped,
             'xfail': self.xfail,
             'xpass': self.xpass,
+            'node_outcomes': self.node_outcomes,
             'failed_nodes': self.failed_nodes,
             'duration_seconds': round(max(0.0, time.monotonic() - self.started_at), 3),
         }

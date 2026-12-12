@@ -72,7 +72,9 @@ class ReportV3Tests(unittest.TestCase):
         self.assertIsNone(summary['arms']['stock']['functional_pass_rate'])
         self.assertEqual(summary['arms']['stock']['strict_pass_rate'], 0.0)
         self.assertEqual(summary['paired']['functional']['comparable_pairs'], 0)
-        self.assertEqual(summary['decision'], 'head_to_head_complete_with_integrity_violations')
+        # With public_contract_status='grader_invalid', comparison is NOT complete (#10)!
+        self.assertEqual(summary['decision'], 'incomplete_or_interrupted')
+        self.assertEqual(len(summary['coverage']['excluded_pairs']), 1)
 
         # Local not_run + scope_violation must NOT count as functional fail!
         local_hdr = dict(header, suite='medium-dev')

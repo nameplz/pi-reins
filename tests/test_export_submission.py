@@ -46,7 +46,13 @@ class ExportAndPackTests(unittest.TestCase):
             (work / 'a.txt').write_text('hello\n', encoding='utf-8')
             out_tar = root / 't1-1-codex.tar'
 
-            with mock.patch('tarfile.TarFile.addfile', side_effect=OSError(errno.ENOSPC, 'No space left on device')):
+            # Test ENOSPC after writing partial bytes (records > 0 archive_bytes_written BEFORE unlink! #30)
+            def _write_then_enospc(self_tar, tarinfo, fileobj=None):
+                self_tar.fileobj.write(b'x' * 500)
+                self_tar.fileobj.flush()
+                raise OSError(errno.ENOSPC, 'No space left on device')
+
+            with mock.patch('tarfile.TarFile.addfile', new=_write_then_enospc):
                 with self.assertRaises(external_trial.PackError) as ctx:
                     external_trial.pack(work, out_tar, allow_git=False)
             diag = ctx.exception.diagnostics
@@ -54,6 +60,7 @@ class ExportAndPackTests(unittest.TestCase):
             self.assertEqual(diag['errno'], errno.ENOSPC)
             self.assertEqual(diag['pack_stage'], 'write')
             self.assertEqual(diag['workspace_file_count'], 1)
+            self.assertGreaterEqual(diag['archive_bytes_written'], 500)
             self.assertIn('dest_free_bytes_before', diag)
             self.assertIn('dest_free_bytes_after', diag)
             # No leftover .part or target tar
@@ -71,20 +78,31 @@ class ExportAndPackTests(unittest.TestCase):
             sha = plan_mod.sha256_file(tar_path)
             receipt_file = root / 'receipts.jsonl'
 
+            # Removing source WITHOUT plan_hash/slot_index/receipt_path MUST fail (#14)
+            with self.assertRaises(ValueError):
+                export_submission.export_local_submission(
+                    tar_path, dest_dir, expected_sha256=sha,
+                    task='task-1', repetition=1, arm='codex',
+                    remove_source=True,
+                )
+            self.assertTrue(tar_path.exists())
+
             # Mismatched SHA fails and leaves source intact, no partial files in dest
             with self.assertRaises(ValueError):
                 export_submission.export_local_submission(
                     tar_path, dest_dir, expected_sha256='0' * 64,
                     task='task-1', repetition=1, arm='codex',
+                    plan_hash='a' * 64, slot_index=0,
                     receipt_path=receipt_file, remove_source=True,
                 )
             self.assertTrue(tar_path.exists())
             self.assertEqual(list(dest_dir.glob('*')), [])
 
-            # Matching SHA publishes atomically, writes receipt, and deletes source
+            # Matching SHA + full metadata publishes atomically, fsyncs receipt, and deletes source
             receipt = export_submission.export_local_submission(
                 tar_path, dest_dir, expected_sha256=sha,
                 task='task-1', repetition=1, arm='codex',
+                plan_hash='a' * 64, slot_index=0,
                 receipt_path=receipt_file, remove_source=True,
             )
             self.assertTrue(receipt['source_cleaned'])

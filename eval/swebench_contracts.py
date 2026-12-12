@@ -76,7 +76,7 @@ def test_invalid_regex_among_multiple_items_reports_diagnostic(tmp_path, capsys)
     captured = capsys.readouterr()
     err_lower = captured.err.lower()
     assert "error" in err_lower
-    assert any(tok in err_lower for tok in ("regex", "regular expression", "unterminated", "pattern", "bad-names-rgxs"))
+    assert "(bar{1,3}" in captured.err or any(tok in err_lower for tok in ("regular expression", "unterminated", "missing )", "invalid regex"))
 ''',
     ),
     'pydata__xarray-6992': (
@@ -176,14 +176,21 @@ def test_where_keep_attrs_coord_provenance_scalars_and_dataset():
     )
     out = xr.where(cond, x, y, keep_attrs=True)
     assert out.attrs == {"units": "K"}
+    assert "cond_attr" not in out.attrs
     assert out.coords["time"].attrs == {"standard_name": "x_time"}
 
-    # Scalar x and scalar y combinations
+    # Scalar x, scalar y, scalar cond, and scalar+scalar combinations (#22)
     out_scalar_x = xr.where(cond, 0.0, y, keep_attrs=True)
-    assert out_scalar_x.coords["time"].attrs == {"standard_name": "y_time"}
+    assert "cond_attr" not in out_scalar_x.attrs
+    assert out_scalar_x.coords["time"].attrs in ({"standard_name": "y_time"}, {"standard_name": "cond_time"})
     out_scalar_y = xr.where(cond, x, 0.0, keep_attrs=True)
     assert out_scalar_y.attrs == {"units": "K"}
     assert out_scalar_y.coords["time"].attrs == {"standard_name": "x_time"}
+    out_both_scalar = xr.where(cond, 1.0, 2.0, keep_attrs=True)
+    assert out_both_scalar.coords["time"].attrs == {"standard_name": "cond_time"}
+    out_scalar_cond = xr.where(True, x, y, keep_attrs=True)
+    assert out_scalar_cond.attrs == {"units": "K"}
+    assert out_scalar_cond.coords["time"].attrs == {"standard_name": "x_time"}
 
     out_drop = xr.where(cond, x, y, keep_attrs=False)
     assert out_drop.attrs == {}
@@ -192,6 +199,7 @@ def test_where_keep_attrs_coord_provenance_scalars_and_dataset():
     ds_y = xr.Dataset({"v": y}, attrs={"title": "ds_y"})
     ds_out = xr.where(cond, ds_x, ds_y, keep_attrs=True)
     assert ds_out.attrs == {"title": "ds_x"}
+    assert ds_out["v"].attrs == {"units": "K"}
     assert ds_out.coords["time"].attrs == {"standard_name": "x_time"}
 ''',
     ),

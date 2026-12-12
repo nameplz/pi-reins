@@ -183,18 +183,68 @@ def unpack(archive, work, *, allow_git=False):
                 dest.chmod(0o755 if member.mode & 0o111 else 0o644)
 
 
+def _pack_walk_fd(dir_fd, prefix, allow_git, entries, counters):
+    """Root-anchored O_NOFOLLOW|O_NONBLOCK walk for pack() — zero lstat-reopen race, zero FIFO hang (#8)."""
+    _O_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
+    _O_DIRECTORY = getattr(os, 'O_DIRECTORY', 0)
+    _O_NONBLOCK = getattr(os, 'O_NONBLOCK', 0)
+    for name in sorted(os.listdir(dir_fd)):
+        if not allow_git and name == '.git':
+            continue
+        rel = f'{prefix}/{name}' if prefix else name
+        st = os.lstat(name, dir_fd=dir_fd)
+        if stat.S_ISDIR(st.st_mode):
+            counters['dirs'] += 1
+            if (counters['files'] + counters['dirs']) > MAX_MEMBERS:
+                raise ValueError('too many submission files')
+            entries.append(('dir', rel, None, 0o755))
+            child_fd = os.open(name, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW, dir_fd=dir_fd)
+            try:
+                _pack_walk_fd(child_fd, rel, allow_git, entries, counters)
+            finally:
+                os.close(child_fd)
+        elif stat.S_ISREG(st.st_mode):
+            file_fd = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK, dir_fd=dir_fd)
+            try:
+                fst = os.fstat(file_fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise ValueError('invalid submission entry')
+                counters['files'] += 1
+                if (counters['files'] + counters['dirs']) > MAX_MEMBERS:
+                    raise ValueError('too many submission files')
+                buf = bytearray()
+                while True:
+                    chunk = os.read(file_fd, 65536)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if counters['bytes'] + len(buf) > MAX_BYTES:
+                        raise ValueError('submission exceeds size limit')
+                counters['bytes'] += len(buf)
+                mode = 0o755 if fst.st_mode & 0o111 else 0o644
+                entries.append(('file', rel, bytes(buf), mode))
+            finally:
+                os.close(file_fd)
+        else:
+            raise ValueError('invalid submission entry')
+
+
 def pack(work, archive, *, allow_git=False):
-    """Pack workspace into tar via exclusive .part temp file, verify size & SHA-256, and non-clobber publish."""
+    """Pack workspace into tar via O_NOFOLLOW|O_NONBLOCK single-read + exclusive .part + non-clobber publish."""
+    import io
+    import workspace as ws_mod
     work = Path(work)
     archive = Path(archive)
     stage = 'scan'
-    size = 0
-    file_count = 0
-    dir_count = 0
+    counters = {'files': 0, 'dirs': 0, 'bytes': 0}
     archive_bytes_written = 0
     free_before, total_bytes = _disk_counters(archive.parent)
     part_path = None
+    _O_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
+    _O_DIRECTORY = getattr(os, 'O_DIRECTORY', 0)
     try:
+        if ws_mod._has_symlink_ancestor(work):
+            raise ValueError('workspace root or ancestor is a symlink')
         wst = os.lstat(work)
         if not stat.S_ISDIR(wst.st_mode) or stat.S_ISLNK(wst.st_mode):
             raise ValueError('workspace root is not a real directory')
@@ -202,36 +252,12 @@ def pack(work, archive, *, allow_git=False):
             stage = 'check_exists'
             raise FileExistsError(errno.EEXIST, 'submission archive already exists', str(archive))
 
-        included = []
-        for dirpath, dirnames, filenames in os.walk(work, followlinks=False):
-            dirnames.sort()
-            filenames.sort()
-            if not allow_git and '.git' in dirnames:
-                dirnames.remove('.git')
-            base = Path(dirpath)
-            for dname in dirnames:
-                full = base / dname
-                rel = full.relative_to(work)
-                info = full.lstat()
-                if not stat.S_ISDIR(info.st_mode):
-                    raise ValueError('invalid submission entry')
-                dir_count += 1
-                if (file_count + dir_count) > MAX_MEMBERS:
-                    raise ValueError('too many submission files')
-                included.append((full, rel, info))
-            for fname in filenames:
-                full = base / fname
-                rel = full.relative_to(work)
-                info = full.lstat()
-                if not stat.S_ISREG(info.st_mode):
-                    raise ValueError('invalid submission entry')
-                file_count += 1
-                size += info.st_size
-                if (file_count + dir_count) > MAX_MEMBERS:
-                    raise ValueError('too many submission files')
-                if size > MAX_BYTES:
-                    raise ValueError('submission exceeds size limit')
-                included.append((full, rel, info))
+        entries = []
+        root_fd = os.open(str(work), os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW)
+        try:
+            _pack_walk_fd(root_fd, '', allow_git, entries, counters)
+        finally:
+            os.close(root_fd)
 
         stage = 'open'
         fd, tmp_name = tempfile.mkstemp(prefix=f'.{archive.name}.', suffix='.part', dir=archive.parent)
@@ -240,18 +266,16 @@ def pack(work, archive, *, allow_git=False):
         try:
             stage = 'write'
             with destination, tarfile.open(fileobj=destination, mode='w:') as bundle:
-                for path, rel, info in included:
-                    if stat.S_ISDIR(info.st_mode):
-                        item = tarfile.TarInfo(rel.as_posix())
+                for kind, rel, payload, mode in entries:
+                    item = tarfile.TarInfo(rel)
+                    if kind == 'dir':
                         item.type = tarfile.DIRTYPE
-                        item.mode = 0o755
+                        item.mode = mode
                         bundle.addfile(item)
                     else:
-                        item = tarfile.TarInfo(rel.as_posix())
-                        item.size = info.st_size
-                        item.mode = 0o755 if info.st_mode & 0o111 else 0o644
-                        with path.open('rb') as src:
-                            bundle.addfile(item, src)
+                        item.size = len(payload)
+                        item.mode = mode
+                        bundle.addfile(item, io.BytesIO(payload))
             stage = 'verify_size'
             archive_bytes_written = part_path.stat().st_size
             if archive_bytes_written > MAX_BYTES:
@@ -263,7 +287,6 @@ def pack(work, archive, *, allow_git=False):
             part_path.unlink(missing_ok=True)
             return digest
         except BaseException:
-            # Record partial bytes written BEFORE unlinking on ENOSPC/write failure (#30)
             try:
                 if part_path is not None and part_path.exists():
                     archive_bytes_written = part_path.stat().st_size
@@ -282,9 +305,9 @@ def pack(work, archive, *, allow_git=False):
             'reason': reason,
             'exception_type': type(exc).__name__,
             'errno': getattr(exc, 'errno', None),
-            'workspace_file_count': file_count,
-            'workspace_dir_count': dir_count,
-            'workspace_bytes': size,
+            'workspace_file_count': counters['files'],
+            'workspace_dir_count': counters['dirs'],
+            'workspace_bytes': counters['bytes'],
             'archive_bytes_written': archive_bytes_written,
             'dest_free_bytes': free_after,
             'dest_free_bytes_before': free_before,

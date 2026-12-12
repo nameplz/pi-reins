@@ -101,6 +101,36 @@ class WorkspaceTests(unittest.TestCase):
             self.assertFalse(diff['diagnostics_complete'])
             self.assertEqual(diff['scope_status'], 'unknown')
 
+    def test_counterexample_8_ancestor_symlink_dunder_meta_and_fifo_nonblocking(self):
+        task = _sample_task()
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            real_work = base / 'real_work'
+            real_work.mkdir()
+            before = self._materialize(task, real_work)
+            (real_work / 'app.py').write_text('def add(a, b):\n    return a + b\n', encoding='utf-8')
+
+            # 1. Ancestor symlink alias/work -> ungradable!
+            alias = base / 'alias'
+            alias.symlink_to(base)
+            res_alias = ws.grade_local(task, alias / 'real_work', before_snapshot=before, env=dict(os.environ))
+            self.assertEqual(res_alias['functional_status'], 'ungradable')
+            self.assertEqual(res_alias['scope_status'], 'unknown')
+
+            # 2. Real file named __meta__ -> caught as unexpected_files!
+            (real_work / '__meta__').write_text('sneaky\n', encoding='utf-8')
+            res_meta = ws.grade_local(task, real_work, before_snapshot=before, env=dict(os.environ))
+            self.assertEqual(res_meta['scope_status'], 'violation')
+            self.assertIn('__meta__', res_meta['workspace']['violations']['unexpected_files'])
+            (real_work / '__meta__').unlink()
+
+            # 3. Editable file replaced by FIFO -> immediately rejected without blocking!
+            (real_work / 'app.py').unlink()
+            os.mkfifo(real_work / 'app.py')
+            res_fifo = ws.grade_local(task, real_work, before_snapshot=before, env=dict(os.environ))
+            self.assertEqual(res_fifo['functional_status'], 'ungradable')
+            self.assertEqual(res_fifo['strict_status'], 'ungradable')
+
     def test_counterexample_19_source_format_hidden_grade_and_timeout_infra_error(self):
         task = {
             'id': 'src-fmt',
@@ -111,6 +141,7 @@ class WorkspaceTests(unittest.TestCase):
                 'check.py': 'from solution import *\nassert add(1, 2) == 3\nprint("reins:visible-check-passed")\n',
             },
             'grade': 'assert add(10, 20) == 30\n',
+            'constraint_grade': 'assert add(3, 4) == 7\n',
         }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

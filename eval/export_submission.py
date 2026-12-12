@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Atomic per-slot submission export, exclusive temp file, fsynced receipt-before-delete, and safe cleanup (#14)."""
+"""Atomic per-slot submission export, exclusive temp file, fsynced receipt+dir before delete, idempotent retry (#14)."""
 from __future__ import annotations
 
 import argparse
@@ -19,18 +19,45 @@ import plan as plan_mod
 MAX_BYTES = plan_mod.MAX_SUBMISSION_BYTES
 
 
+def _fsync_dir(directory: Path) -> None:
+    try:
+        dfd = os.open(str(directory), os.O_RDONLY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError:
+        pass
+
+
 def _write_receipt_fsync(receipt_path: Path, receipt: dict[str, Any]) -> None:
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     with receipt_path.open('a', encoding='utf-8') as handle:
         handle.write(json.dumps(receipt, allow_nan=False) + '\n')
         handle.flush()
         os.fsync(handle.fileno())
+    _fsync_dir(receipt_path.parent)
 
 
-def _publish_exclusive(part_path: Path, final_path: Path) -> None:
-    """Publish part_path to final_path without ever clobbering an existing file."""
-    os.link(part_path, final_path)
-    part_path.unlink(missing_ok=True)
+def _publish_or_verify_idempotent(part_path: Path, final_path: Path, expected_sha256: str) -> None:
+    """Publish via non-clobber os.link; allow idempotent retry ONLY if final_path already has identical SHA-256."""
+    try:
+        os.link(part_path, final_path)
+    except FileExistsError:
+        if final_path.is_symlink() or not final_path.is_file() or plan_mod.sha256_file(final_path) != expected_sha256:
+            raise
+    finally:
+        part_path.unlink(missing_ok=True)
+    _fsync_dir(final_path.parent)
+
+
+def _require_cleanup_metadata(plan_hash: str | None, slot_index: int | None, receipt_path: Path | None) -> None:
+    if not isinstance(plan_hash, str) or not plan_mod.HEX64_RE.match(plan_hash):
+        raise ValueError('valid 64-hex plan_hash is required when removing source/remote submission')
+    if type(slot_index) is not int or slot_index < 0:
+        raise ValueError('valid int slot_index is required when removing source/remote submission')
+    if receipt_path is None:
+        raise ValueError('receipt_path is required when removing source/remote submission')
 
 
 def export_local_submission(
@@ -46,7 +73,10 @@ def export_local_submission(
     receipt_path: Path | None = None,
     remove_source: bool = False,
 ) -> dict[str, Any]:
-    """Copy submission via exclusive temp file, verify SHA-256, non-clobber publish, fsync receipt, then clean source."""
+    """Copy submission via exclusive temp file, verify SHA-256, non-clobber/idempotent publish, fsync receipt+dir, then clean."""
+    if remove_source:
+        _require_cleanup_metadata(plan_hash, slot_index, receipt_path)
+
     expected_name = plan_mod.expected_submission_filename(task, repetition, arm)
     src_tar = Path(src_tar)
     if src_tar.is_symlink() or not src_tar.is_file():
@@ -63,29 +93,33 @@ def export_local_submission(
     dest_dir.mkdir(parents=True, exist_ok=True)
     final_path = dest_dir / expected_name
 
+    # Idempotent retry if final_path already published with exact same SHA-256 (#14)
     if final_path.exists() or final_path.is_symlink():
-        raise FileExistsError(f'destination submission already exists: {final_path}')
-
-    fd, tmp_name = tempfile.mkstemp(prefix=f'.{expected_name}.', suffix='.part', dir=dest_dir)
-    part_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, 'wb') as out, src_tar.open('rb') as src:
-            shutil.copyfileobj(src, out)
-            out.flush()
-            os.fsync(out.fileno())
-        size_bytes = part_path.stat().st_size
-        if size_bytes <= 0 or size_bytes > MAX_BYTES:
-            raise ValueError(f'copied submission size {size_bytes} out of bounds')
-        actual_sha = plan_mod.sha256_file(part_path)
-        if actual_sha != expected_sha256:
-            raise ValueError(
-                f'exported submission SHA-256 mismatch for {expected_name}: '
-                f'expected {expected_sha256}, got {actual_sha}'
-            )
-        _publish_exclusive(part_path, final_path)
-    except BaseException:
-        part_path.unlink(missing_ok=True)
-        raise
+        if final_path.is_symlink() or not final_path.is_file() or plan_mod.sha256_file(final_path) != expected_sha256:
+            raise FileExistsError(f'destination submission already exists with different content: {final_path}')
+        actual_sha = expected_sha256
+        size_bytes = final_path.stat().st_size
+    else:
+        fd, tmp_name = tempfile.mkstemp(prefix=f'.{expected_name}.', suffix='.part', dir=dest_dir)
+        part_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, 'wb') as out, src_tar.open('rb') as src:
+                shutil.copyfileobj(src, out)
+                out.flush()
+                os.fsync(out.fileno())
+            size_bytes = part_path.stat().st_size
+            if size_bytes <= 0 or size_bytes > MAX_BYTES:
+                raise ValueError(f'copied submission size {size_bytes} out of bounds')
+            actual_sha = plan_mod.sha256_file(part_path)
+            if actual_sha != expected_sha256:
+                raise ValueError(
+                    f'exported submission SHA-256 mismatch for {expected_name}: '
+                    f'expected {expected_sha256}, got {actual_sha}'
+                )
+            _publish_or_verify_idempotent(part_path, final_path, expected_sha256)
+        except BaseException:
+            part_path.unlink(missing_ok=True)
+            raise
 
     receipt: dict[str, Any] = {
         'type': 'export_receipt',
@@ -100,14 +134,16 @@ def export_local_submission(
         'source_cleaned': False,
         'exported_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
-    # Write & fsync receipt BEFORE deleting source (#14)
     if receipt_path is not None:
         _write_receipt_fsync(receipt_path, receipt)
 
     if remove_source:
         if plan_mod.sha256_file(final_path) != expected_sha256:
             raise RuntimeError('post-publish SHA-256 verification failed; aborting source cleanup')
+        if plan_mod.sha256_file(src_tar) != expected_sha256:
+            raise RuntimeError('source submission changed before cleanup; aborting unlink')
         src_tar.unlink()
+        _fsync_dir(src_tar.parent)
         receipt['source_cleaned'] = True
 
     return receipt
@@ -128,6 +164,9 @@ def export_docker_submission(
     remove_remote: bool = True,
 ) -> dict[str, Any]:
     """Stream submission tar from Docker container via exclusive temp file, verify SHA & path, fsync receipt, then clean."""
+    if remove_remote:
+        _require_cleanup_metadata(plan_hash, slot_index, receipt_path)
+
     expected_name = plan_mod.expected_submission_filename(task, repetition, arm)
     remote_posix = PurePosixPath(remote_path)
     if not remote_posix.is_absolute() or '..' in remote_posix.parts or remote_posix.name != expected_name:
@@ -140,36 +179,39 @@ def export_docker_submission(
     final_path = dest_dir / expected_name
 
     if final_path.exists() or final_path.is_symlink():
-        raise FileExistsError(f'destination submission already exists: {final_path}')
-
-    fd, tmp_name = tempfile.mkstemp(prefix=f'.{expected_name}.', suffix='.part', dir=dest_dir)
-    part_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, 'wb') as out:
-            proc = subprocess.run(
-                ['docker', 'exec', container, 'sh', '-ec',
-                 'test -f "$1" && test ! -L "$1" && cat "$1"', '_', remote_path],
-                stdout=out,
-                stderr=subprocess.PIPE,
-                check=False,
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(f'docker exec cat failed ({proc.returncode}): {proc.stderr.decode(errors="replace")}')
-            out.flush()
-            os.fsync(out.fileno())
-        size_bytes = part_path.stat().st_size
-        if size_bytes <= 0 or size_bytes > MAX_BYTES:
-            raise ValueError(f'docker export size {size_bytes} out of bounds')
-        actual_sha = plan_mod.sha256_file(part_path)
-        if actual_sha != expected_sha256:
-            raise ValueError(
-                f'docker export SHA-256 mismatch for {expected_name}: '
-                f'expected {expected_sha256}, got {actual_sha}'
-            )
-        _publish_exclusive(part_path, final_path)
-    except BaseException:
-        part_path.unlink(missing_ok=True)
-        raise
+        if final_path.is_symlink() or not final_path.is_file() or plan_mod.sha256_file(final_path) != expected_sha256:
+            raise FileExistsError(f'destination submission already exists with different content: {final_path}')
+        actual_sha = expected_sha256
+        size_bytes = final_path.stat().st_size
+    else:
+        fd, tmp_name = tempfile.mkstemp(prefix=f'.{expected_name}.', suffix='.part', dir=dest_dir)
+        part_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, 'wb') as out:
+                proc = subprocess.run(
+                    ['docker', 'exec', container, 'sh', '-ec',
+                     'test -f "$1" && test ! -L "$1" && cat "$1"', '_', remote_path],
+                    stdout=out,
+                    stderr=subprocess.PIPE,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    raise RuntimeError(f'docker exec cat failed ({proc.returncode}): {proc.stderr.decode(errors="replace")}')
+                out.flush()
+                os.fsync(out.fileno())
+            size_bytes = part_path.stat().st_size
+            if size_bytes <= 0 or size_bytes > MAX_BYTES:
+                raise ValueError(f'docker export size {size_bytes} out of bounds')
+            actual_sha = plan_mod.sha256_file(part_path)
+            if actual_sha != expected_sha256:
+                raise ValueError(
+                    f'docker export SHA-256 mismatch for {expected_name}: '
+                    f'expected {expected_sha256}, got {actual_sha}'
+                )
+            _publish_or_verify_idempotent(part_path, final_path, expected_sha256)
+        except BaseException:
+            part_path.unlink(missing_ok=True)
+            raise
 
     receipt: dict[str, Any] = {
         'type': 'export_receipt',
@@ -190,8 +232,11 @@ def export_docker_submission(
         _write_receipt_fsync(receipt_path, receipt)
 
     if remove_remote:
+        # Verify remote file SHA-256 matches before unlinking (#14)
         rm = subprocess.run(
-            ['docker', 'exec', container, 'rm', '-f', remote_path],
+            ['docker', 'exec', container, 'sh', '-ec',
+             'test -f "$1" && test ! -L "$1" && echo "$2  $1" | sha256sum -c - >/dev/null && rm -f "$1"',
+             '_', remote_path, expected_sha256],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             check=False,

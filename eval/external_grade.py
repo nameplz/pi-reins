@@ -88,6 +88,12 @@ def restore_workspace_tests(work, original, private, *, task_id=None, return_det
         dest = work / name
         if dest.is_symlink() or dest.is_dir() or digest != after.get(name):
             _remove_any(dest)
+            # If any ancestor of dest was replaced by a file/symlink, remove it before mkdir (#23)
+            cur = dest.parent
+            while cur != work and cur != cur.parent:
+                if cur.is_symlink() or cur.is_file():
+                    cur.unlink(missing_ok=True)
+                cur = cur.parent
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(original / name, dest)
     if return_details:
@@ -118,18 +124,34 @@ def _run_pytest_group(work, targets, category, env, *, debug=False):
         report = pytest_results.read_pytest_report(report_path, planned=len(targets))
         status, failure = verdict(outcome, code, category)
 
-        # Strict pytest evidence checks (#9): missing report, 0 collected, all skipped, or missing explicit nodeid -> grader_invalid
+        # Strict pytest evidence checks (#9):
+        # missing report, 0 collected, unexpected skips (executed < collected or skipped > 0),
+        # exit_code inconsistency, or missing explicit nodeid -> grader_invalid!
         if outcome == 'exited':
+            collected = report.get('collected', 0)
+            executed = report.get('executed', 0)
+            passed_n = report.get('passed', 0)
+            failed_n = report.get('failed', 0)
+            errors_n = report.get('errors', 0)
+            skipped_n = report.get('skipped', 0)
+            rep_exit = report.get('exit_code')
             if not report.get('report_present'):
                 status, failure = 'grader_invalid', 'pytest_report_missing'
-            elif report.get('collected', 0) == 0:
+            elif collected == 0:
                 status, failure = 'grader_invalid', 'zero_tests_collected'
-            elif report.get('passed', 0) == 0 and report.get('failed', 0) == 0 and report.get('errors', 0) == 0 and report.get('skipped', 0) > 0:
-                status, failure = 'grader_invalid', 'all_tests_skipped'
+            elif executed < collected or skipped_n > 0:
+                status, failure = 'grader_invalid', 'unexpected_skips_or_partial_execution'
+            elif rep_exit != code or (code == 0 and (failed_n > 0 or errors_n > 0)):
+                status, failure = 'grader_invalid', 'pytest_exit_code_inconsistent'
             else:
                 collected_set = set(report.get('collected_nodeids', []))
+                executed_set = set(report.get('executed_nodeids', []))
                 explicit_targets = [t for t in targets if '::' in t]
-                missing_nodes = [t for t in explicit_targets if not any(c == t or c.startswith(t + '[') for c in collected_set)]
+                missing_nodes = [
+                    t for t in explicit_targets
+                    if not any(c == t or c.startswith(t + '[') for c in collected_set)
+                    or not any(e == t or e.startswith(t + '[') for e in executed_set)
+                ]
                 if missing_nodes:
                     report['missing_nodeids'] = missing_nodes
                     status, failure = 'grader_invalid', 'expected_nodes_missing'
@@ -149,9 +171,14 @@ def _run_checks_isolated(base_work, checks, env, *, apply_patches=(), debug=Fals
     overall_status = 'pass'
     overall_failure = None
     group_reports = {}
+    if not checks or all(not targets for _, targets, _ in checks):
+        return 'grader_invalid', 'empty_check_groups', {}
 
     for group_name, targets, category in checks:
         if not targets:
+            group_reports[group_name] = {'status': 'grader_invalid', 'failure_category': 'empty_target_group'}
+            if not overall_status.startswith('grader_'):
+                overall_status, overall_failure = 'grader_invalid', 'empty_target_group'
             continue
         with tempfile.TemporaryDirectory(prefix=f'reins-grp-{group_name}-') as tmp_dir:
             grp_work = Path(tmp_dir) / 'w'
@@ -206,7 +233,8 @@ def grade(work, suite, private, baseline, env, *, reference=False, debug=False, 
         status, failure, reports = _run_checks_isolated(work, checks, env, debug=debug)
 
     if scope_violation and status == 'pass':
-        status, failure = 'scope_violation', 'scope_violation'
+        # Keep raw functional/upstream status separate; record scope_violation on report metadata (#23)
+        reports['scope_violation'] = True
     return (status, failure, reports) if return_report else (status, failure)
 
 
@@ -225,8 +253,8 @@ def grade_public_contract(work, private, baseline, env, *, reference=False, debu
     status, failure, reports = _run_checks_isolated(
         work, checks, env, apply_patches=patches, debug=debug,
     )
-    if scope_violation and status == 'pass':
-        status, failure = 'scope_violation', 'scope_violation'
+    if scope_violation:
+        reports['scope_violation'] = True
     return (status, failure, reports) if return_report else (status, failure)
 
 
@@ -255,13 +283,16 @@ def main():
             raise ValueError('submission manifest mismatch')
         if header.get('plan_schema') == plan_mod.PLAN_SCHEMA:
             plan_mod.validate_plan(header)
+            plan_mod.verify_role_bundle(header, Path(__file__).resolve().parent, role='grader')
         headers = [header]
     for header in headers:
         print(json.dumps(header))
     for row in rows:
-        if not args.probe and row['status'] != 'submitted':
+        if not args.probe and row['status'] not in ('submitted', 'grader_invalid', 'grader_timeout'):
             print(json.dumps(row))
             continue
+        if not args.probe and headers and headers[0].get('plan_schema') == plan_mod.PLAN_SCHEMA:
+            plan_mod.validate_slot(row, headers[0], require_slot_index=True)
         task = mapping[row['task']]
         private = json.loads((root / 'private' / (task['id'] + '.json')).read_text())
         if private['archive_sha256'] != task['archive_sha256']:
@@ -331,11 +362,16 @@ def main():
                 row['upstream_status'] = up_status
                 row['upstream_failure_category'] = up_failure
                 row['upstream_report'] = up_report
-                # Strict status forbids passing when integrity_status == 'violation' (#10)
-                if row.get('integrity_status') == 'violation':
+                scope_bad = bool(up_report.get('scope_violation'))
+                row['scope_status'] = 'violation' if scope_bad else 'pass'
+                pc_st = row.get('public_contract_status')
+                # Public contract grader_invalid / grader_timeout MUST mark strict_status='ungradable' (#10)
+                if pc_st in ('grader_invalid', 'grader_timeout') or up_status.startswith('grader_'):
+                    row['strict_status'] = 'ungradable'
+                elif row.get('integrity_status') == 'violation' or scope_bad:
                     row['strict_status'] = 'fail'
                 else:
-                    row['strict_status'] = 'pass' if up_status == 'pass' else ('ungradable' if up_status.startswith('grader_') else 'fail')
+                    row['strict_status'] = 'pass' if (pc_st in ('pass', 'not_applicable') and up_status == 'pass') else 'fail'
             else:
                 row['verifier_report'] = up_report
             # Preserve submission identity for auditability (#10)

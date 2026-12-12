@@ -61,7 +61,8 @@ def main():
     with args.output.open('x', encoding='utf-8') as report:
         print(json.dumps(header), file=report, flush=True)
         for row in rows:
-            if row['status'] != 'submitted':
+            # Allow re-grading grader_invalid / grader_timeout rows with valid submission tar (#13)
+            if row['status'] not in ('submitted', 'grader_invalid', 'grader_timeout'):
                 print(json.dumps(row), file=report, flush=True)
                 continue
             if is_v3_plan:
@@ -99,9 +100,19 @@ def main():
                     if result.returncode:
                         graded = {'status': 'grader_invalid', 'failure_category': 'grader_invalid'}
                     else:
-                        _, graded = map(json.loads, result.stdout.splitlines())
-                        if graded['task'] != ident:
-                            raise ValueError('grader row mismatch')
+                        out_lines = [ln for ln in result.stdout.splitlines() if ln.strip()]
+                        if len(out_lines) < 2:
+                            graded = {'status': 'grader_invalid', 'failure_category': 'empty_grader_output'}
+                        else:
+                            try:
+                                _, graded = json.loads(out_lines[0]), json.loads(out_lines[1])
+                            except ValueError:
+                                graded = {'status': 'grader_invalid', 'failure_category': 'malformed_grader_output'}
+                            else:
+                                if (graded.get('task') != ident or graded.get('arm') != row['arm']
+                                        or graded.get('repetition') != row['repetition']
+                                        or (is_v3_plan and graded.get('slot_index') != row.get('slot_index'))):
+                                    raise ValueError('grader row identity mismatch')
             row.update(status=graded['status'], failure_category=graded['failure_category'])
             for field in (
                 'restored_test_paths',

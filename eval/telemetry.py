@@ -189,6 +189,9 @@ def run_command_capture(
                     except subprocess.TimeoutExpired:
                         outcome = 'timeout'
                         exit_code = None
+                    if terminated_flag[0]:
+                        outcome = 'terminated'
+                        exit_code = None
             except KeyboardInterrupt:
                 outcome = 'interrupted'
                 exit_code = None
@@ -230,8 +233,15 @@ class AttemptLedger:
         if self.path is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
 
-    def load_prior(self, prior_path: Path, expected_plan_hash: str) -> dict[int, list[dict[str, Any]]]:
-        """Load and validate prior attempt records for --resume-attempts."""
+    def load_prior(
+        self,
+        prior_path: Path,
+        expected_plan_hash: str,
+        *,
+        plan_obj: dict[str, Any] | None = None,
+    ) -> dict[int, list[dict[str, Any]]]:
+        """Load and strictly validate prior attempt records against plan_hash and plan schedule (#11)."""
+        import plan as plan_mod
         raw = Path(prior_path).read_bytes()
         if raw and not raw.endswith(b'\n'):
             raise ValueError(f'truncated prior attempts ledger: {prior_path}')
@@ -243,10 +253,17 @@ class AttemptLedger:
             rec = json.loads(line)
             if rec.get('type') != 'attempt' or rec.get('plan_hash') != expected_plan_hash:
                 raise ValueError(f'prior attempts ledger mismatch at line {line_no}')
-            s_idx = rec.get('slot_index')
+            if plan_obj is not None:
+                s_idx, _ = plan_mod.validate_slot(rec, plan_obj, require_slot_index=True)
+            else:
+                s_idx = rec.get('slot_index')
+                if type(s_idx) is not int or s_idx < 0:
+                    raise ValueError(f'invalid slot_index in prior ledger line {line_no}')
+                if not isinstance(rec.get('task'), str) or not isinstance(rec.get('arm'), str) or type(rec.get('repetition')) is not int:
+                    raise ValueError(f'missing task/arm/repetition in prior ledger line {line_no}')
             att = rec.get('attempt')
-            if type(s_idx) is not int or type(att) is not int or att < 1:
-                raise ValueError(f'invalid slot_index/attempt in prior ledger line {line_no}')
+            if type(att) is not int or att < 1:
+                raise ValueError(f'invalid attempt in prior ledger line {line_no}')
             if (s_idx, att) in seen:
                 raise ValueError(f'duplicate attempt ({s_idx}, {att}) in prior ledger')
             seen.add((s_idx, att))
@@ -555,12 +572,13 @@ def summarize_tools_pi(records: list[dict[str, Any]], *, visible_pass: str = VIS
                     if type(exit_code) is int and exit_code != 0:
                         shell_nonzero_exits += 1
                     elif exit_code is None:
-                        # Pi bash end without explicit exitCode: classify as shell_nonzero_exits if command ran,
-                        # or shell_execution_errors if explicitly timed out/cancelled
-                        if any(h in out_text.lower() for h in ('timed out', 'timeout', 'cancelled', 'aborted')):
-                            shell_execution_errors += 1
-                        else:
+                        # Without an explicit exitCode, only count shell_nonzero_exits if output reports an exit status;
+                        # otherwise classify as shell_execution_errors (#18).
+                        low = out_text.lower()
+                        if any(h in low for h in ('exit code', 'exited with', 'returncode', 'status ')):
                             shell_nonzero_exits += 1
+                        else:
+                            shell_execution_errors += 1
                     else:
                         shell_execution_errors += 1
                 else:
@@ -674,6 +692,10 @@ def summarize_tools_codex(records: list[dict[str, Any]], *, visible_pass: str = 
 
             if itype == 'command_execution':
                 cmd = str(item.get('command') or (meta['command'] if meta else '') or '').strip()
+                # Verify started command matches completed command for the same item.id (#18)
+                cmd_matches_start = bool(has_matching_start and meta is not None and meta['command'] == cmd)
+                if has_matching_start and not cmd_matches_start:
+                    unknown_tool_results += 1
                 check_kind = classify_check_command(cmd)
                 exit_code = item.get('exit_code')
                 status = item.get('status')
@@ -707,8 +729,8 @@ def summarize_tools_codex(records: list[dict[str, Any]], *, visible_pass: str = 
                     if not is_err and has_int_exit and exit_code == 0:
                         visible_bucket['succeeded'] += 1
                         visible_exact_ok += 1
-                        # Only count verified_passes when matched with item.started (prevents synthetic/unpaired completions)
-                        if has_marker and has_matching_start:
+                        # Only count verified_passes when matched with item.started AND identical command (#18)
+                        if has_marker and cmd_matches_start:
                             visible_bucket['verified_passes'] += 1
                     elif is_err:
                         visible_bucket['failed'] += 1
@@ -720,7 +742,7 @@ def summarize_tools_codex(records: list[dict[str, Any]], *, visible_pass: str = 
                         phase1_bucket['marker_observed'] += 1
                     if not is_err and has_int_exit and exit_code == 0:
                         phase1_bucket['succeeded'] += 1
-                        if has_marker and has_matching_start:
+                        if has_marker and cmd_matches_start:
                             phase1_bucket['verified_passes'] += 1
                     elif is_err:
                         phase1_bucket['failed'] += 1
