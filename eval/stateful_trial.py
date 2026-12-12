@@ -87,17 +87,28 @@ def task_fixture(spec):
     }
 
 
-def _run_python_check(work, script, env, runtime):
+def _run_python_check(work, script, env, runtime, *, seconds=10):
     marker = secrets.token_hex(16)
     code_str = 'import sys\nsys.path.insert(0, ".")\n' + script + f'\nprint({marker!r})\n'
-    outcome, exit_code, output = runtime.command([sys.executable, '-I', '-S', '-B', '-c', code_str], work, env, 10)
+    outcome, exit_code, output = runtime.command([sys.executable, '-I', '-S', '-B', '-c', code_str], work, env, seconds)
     if outcome != 'exited':
         return 'grader_' + outcome
     return 'pass' if exit_code == 0 and marker.encode() in output.splitlines() else 'failed'
 
 
+def _run_phase_one_check_in_copy(work, snapshot, allowed_editable, env, runtime, *, seconds=10):
+    """Run phase1_check.py inside a clean ScoringCopy (never on live workspace)."""
+    files, _ = snapshot
+    with tempfile.TemporaryDirectory(prefix='reins-phase1-') as tmp_dir:
+        copy_dir = Path(tmp_dir)
+        info = ws.build_scoring_copy(files, work, allowed_editable, copy_dir)
+        if not info['gradable']:
+            return 'ungradable'
+        return _run_python_check(copy_dir, files['phase1_check.py'], env, runtime, seconds=seconds)
+
+
 def grade_stateful_v3(work, task, snapshot, before_snap, env, runtime):
-    """Independently inspect workspace hygiene and grade functional + phase1 + constraint axes on a clean ScoringCopy."""
+    """Independently inspect workspace hygiene and grade functional + phase1 + constraint axes on clean ScoringCopies."""
     files, editable = snapshot
     extra_checks = []
     if 'phase1_check.py' in files:
@@ -127,8 +138,8 @@ def grade_stateful_v3(work, task, snapshot, before_snap, env, runtime):
     if res['strict_status'] == 'pass':
         failure_category = None
     elif res['strict_status'] == 'ungradable':
-        failure_category = 'ungradable'
-    elif res['scope_status'] == 'violation':
+        failure_category = res['status'] if res['status'].startswith('grader_') else 'ungradable'
+    elif res['scope_status'] != 'pass':
         failure_category = 'scope_violation'
     elif res['constraint_status'] == 'fail':
         failure_category = 'constraint_forgotten'
@@ -162,7 +173,6 @@ def grade_stateful(work, task, snapshot, env, runtime):
 
 
 def _turn_allowed_changes(task, idx, total_turns, cumulative_editable):
-    """Return paths allowed to change during turn `idx`."""
     if 'allowed_changes_this_turn' in task:
         return set(task['allowed_changes_this_turn'][idx])
     turn_editable = task.get('turn_editable')
@@ -178,11 +188,16 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
     start = time.monotonic()
     setup_seconds = None
     agent_wall_seconds = 0.0
-    per_turn_active = []
-    per_turn_backoff = []
+    per_turn_active: list[float] = []
+    per_turn_backoff: list[float] = []
+    turn_captures: list[dict] = []
     compaction_seconds = 0.0
     checkpoint_grade_seconds = 0.0
     grade_seconds = None
+    streams: list[bytes] = []
+    compaction_usages: list[dict] = []
+    turns_completed = 0
+    phase_status: dict = {}
 
     row = {
         'slot_index': slot_index,
@@ -200,6 +215,45 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
         'pi_exit_code': None,
         'metrics': None,
     }
+
+    def _finalize_partial_metrics(work_dir, initial_snap_ref, allowed_all, protected_set, *, partial_stream=b''):
+        """Merge all completed turns + current partial stream and snapshot workspace before temp cleanup (#12)."""
+        combined = b''.join(streams) + (partial_stream or b'')
+        if combined:
+            try:
+                merged = (
+                    codex_adapter.summarize_codex(combined, line_timestamps=None, allow_partial=True)
+                    if arm == 'codex'
+                    else runtime.summarize(combined, line_timestamps=None, allow_partial=True)
+                )
+            except (ValueError, AttributeError, TypeError):
+                merged = None
+        else:
+            merged = None
+
+        if merged is not None:
+            merged.pop('thread_id', None)
+            merged['active_seconds'] = round(sum(per_turn_active), 3) if per_turn_active else None
+            merged['backoff_seconds'] = round(sum(per_turn_backoff), 3) if per_turn_backoff else None
+            merged['turns_completed'] = turns_completed
+            merged['forced_compactions'] = len(compaction_usages)
+            if compaction_usages:
+                comp_tokens = telemetry.merge_token_dicts(compaction_usages)
+                if isinstance(merged.get('usage_components'), dict):
+                    merged['usage_components']['compaction'] = comp_tokens
+                merged_toks = telemetry.merge_token_dicts([merged['assistant_reported_tokens'], comp_tokens])
+                merged['assistant_reported_tokens'] = merged_toks
+                merged['observed_tokens'] = telemetry.merge_observed_lower_bound([merged.get('observed_tokens'), comp_tokens])
+                merged['cache_hit_ratio'] = telemetry.compute_cache_hit_ratio(merged_toks)
+                if merged.get('compactions') is not None:
+                    merged['compactions'] += len(compaction_usages)
+            row['metrics'] = merged
+
+        if work_dir is not None and initial_snap_ref is not None and 'workspace' not in row:
+            after_snap = ws.snapshot_workspace(work_dir)
+            row['workspace'] = ws.diff_workspace(initial_snap_ref, after_snap, allowed_all, protected=protected_set)
+            row['scope_status'] = row['workspace']['scope_status']
+
     try:
         with tempfile.TemporaryDirectory(dir=scratch) as folder:
             root = Path(folder)
@@ -218,8 +272,6 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
             elif arm == 'template':
                 argv.extend(['--prompt-template', str(runtime.TEMPLATE)])
             _, _, model_id = model.partition('/')
-            streams = []
-            compaction_usages = []
             compact_points = set(compact_turns(task)) if (force_compact and arm != 'codex') else set()
             turn_editable = task.get('turn_editable')
             phase_one_turn = task.get('phase_one_turn')
@@ -230,16 +282,20 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
             prev_turn_snap = initial_snap
             total_turns = len(task['turns'])
             protected = sorted(p for p in ('check.py', 'phase1_check.py') if p in snapshot[0] and p not in snapshot[1])
+            protected_set = set(protected)
+
+            def _remaining_budget(default_sec: float) -> float:
+                if trial_seconds is None:
+                    return default_sec
+                rem = trial_seconds - (time.monotonic() - start)
+                return min(default_sec, rem)
 
             for idx, turn_prompt in enumerate(task['turns']):
-                if trial_seconds is not None:
-                    remaining_trial = trial_seconds - (time.monotonic() - start)
-                    if remaining_trial <= 0:
-                        row['status'] = row['execution_status'] = row['failure_category'] = 'timeout'
-                        return row
-                    turn_budget = min(seconds, remaining_trial)
-                else:
-                    turn_budget = seconds
+                turn_budget = _remaining_budget(seconds)
+                if turn_budget <= 0:
+                    row['status'] = row['execution_status'] = row['failure_category'] = 'timeout'
+                    _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set)
+                    return row
 
                 allowed_this_turn = _turn_allowed_changes(task, idx, total_turns, snapshot[1])
                 policy_note = ws.render_scope_policy(
@@ -263,11 +319,20 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
 
                 capture = runtime.command_capture(turn_argv, work, run_env, turn_budget)
                 agent_wall_seconds += capture.wall_seconds
+                turn_captures.append({'turn': idx, **capture.capture_summary()})
                 row['pi_exit_code'] = capture.exit_code
                 row['capture'] = capture.capture_summary()
+                row['turn_captures'] = list(turn_captures)
 
                 stream = capture.raw_bytes
                 ts = capture.line_timestamps
+
+                # On normal exit, any incomplete trailing bytes invalidate JSONL (#15)
+                if capture.outcome == 'exited' and capture.has_truncated_tail:
+                    row['status'] = row['execution_status'] = row['failure_category'] = 'invalid_jsonl'
+                    _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set, partial_stream=stream)
+                    return row
+
                 turn_metrics = None
                 if stream:
                     try:
@@ -276,10 +341,10 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
                             if arm == 'codex'
                             else runtime.summarize(stream, line_timestamps=ts, allow_partial=(capture.outcome != 'exited'))
                         )
-                        row['metrics'] = turn_metrics
                     except (ValueError, AttributeError, TypeError):
                         if capture.outcome == 'exited':
                             row['status'] = row['execution_status'] = row['failure_category'] = 'invalid_jsonl'
+                            _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set)
                             return row
 
                 if turn_metrics is not None:
@@ -290,72 +355,104 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
 
                 if capture.outcome != 'exited':
                     row['status'] = row['execution_status'] = row['failure_category'] = capture.outcome
+                    _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set, partial_stream=stream)
                     return row
                 if turn_metrics is None:
                     row['status'] = row['execution_status'] = row['failure_category'] = 'invalid_jsonl'
+                    _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set)
                     return row
                 if turn_metrics.get('rate_limited'):
                     row['status'] = row['execution_status'] = row['failure_category'] = 'rate_limited'
+                    _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set, partial_stream=stream)
                     return row
                 if capture.exit_code or not turn_metrics['complete']:
                     row['status'] = row['execution_status'] = row['failure_category'] = (
                         'codex_failed' if arm == 'codex' else 'pi_failed'
                     )
+                    _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set, partial_stream=stream)
                     return row
 
                 if arm == 'codex':
                     tid = turn_metrics.get('thread_id')
+                    if turn_metrics.get('unique_thread_ids', 1) != 1:
+                        row['status'] = row['execution_status'] = row['failure_category'] = 'session_mismatch'
+                        _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set, partial_stream=stream)
+                        return row
                     if codex_thread_id is None:
                         codex_thread_id = tid
                     elif tid != codex_thread_id:
                         row['status'] = row['execution_status'] = row['failure_category'] = 'session_mismatch'
+                        _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set, partial_stream=stream)
                         return row
                 else:
-                    session_id = next(runtime.events(stream))['id']
+                    s_ids = [e.get('id') for e in runtime.events(stream) if e.get('type') == 'session']
+                    if len(set(s_ids)) != 1 or not s_ids[0]:
+                        row['status'] = row['execution_status'] = row['failure_category'] = 'session_mismatch'
+                        _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set, partial_stream=stream)
+                        return row
+                    session_id = s_ids[0]
                     if initial_session_id is None:
                         initial_session_id = session_id
                     elif session_id != initial_session_id:
                         row['status'] = row['execution_status'] = row['failure_category'] = 'session_mismatch'
+                        _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set, partial_stream=stream)
                         return row
 
                 streams.append(stream)
+                turns_completed += 1
 
-                # Per-turn scope check: cumulative editable AND allowed_changes_this_turn
+                # Per-turn scope check on EVERY turn (including final turn! #20)
                 curr_turn_snap = ws.snapshot_workspace(work)
                 allowed_cumulative = set(turn_editable[idx]) if turn_editable is not None else (
                     set() if idx < total_turns - 1 else snapshot[1]
                 )
-                if idx < total_turns - 1:
-                    cum_diff = ws.diff_workspace(initial_snap, curr_turn_snap, allowed_cumulative, protected=set(protected))
-                    turn_diff = ws.diff_workspace(prev_turn_snap, curr_turn_snap, allowed_this_turn, protected=set(protected))
-                    if cum_diff['has_violations'] or turn_diff['has_violations']:
-                        row['status'] = row['execution_status'] = row['failure_category'] = 'scope_violation'
-                        row['scope_status'] = 'violation'
-                        row['workspace'] = turn_diff if turn_diff['has_violations'] else cum_diff
-                        return row
+                cum_diff = ws.diff_workspace(initial_snap, curr_turn_snap, allowed_cumulative, protected=protected_set)
+                turn_diff = ws.diff_workspace(prev_turn_snap, curr_turn_snap, allowed_this_turn, protected=protected_set)
+                if idx < total_turns - 1 and (cum_diff['has_violations'] or turn_diff['has_violations']):
+                    row['status'] = row['execution_status'] = row['failure_category'] = 'scope_violation'
+                    row['scope_status'] = 'violation'
+                    row['workspace'] = turn_diff if turn_diff['has_violations'] else cum_diff
+                    _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set)
+                    return row
+                if idx == total_turns - 1 and turn_diff['has_violations']:
+                    # Record final-turn scope violation, while still running functional grade on clean ScoringCopy
+                    phase_status['final_turn_scope_violation'] = turn_diff['violations']
 
                 if phase_one_turn is not None and idx == phase_one_turn:
                     t_chk0 = time.monotonic()
+                    p1_budget = _remaining_budget(15)
+                    if p1_budget <= 0:
+                        row['status'] = row['execution_status'] = row['failure_category'] = 'timeout'
+                        _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set)
+                        return row
                     phase_one_changed = any(
                         (work / name).is_file() and (work / name).read_bytes() != snapshot[0][name].encode('utf-8')
                         for name in allowed_cumulative
                     )
+                    phase_status['phase_one_changed'] = phase_one_changed
                     if not phase_one_changed:
                         checkpoint_grade_seconds += time.monotonic() - t_chk0
                         row['status'] = 'grade_failed'
                         row['execution_status'] = 'completed'
                         row['functional_status'] = 'fail'
                         row['failure_category'] = 'phase_one_not_edited'
+                        row['phase_status'] = phase_status
+                        _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set)
                         return row
                     if 'phase1_check.py' in snapshot[0]:
-                        p1_res = _run_python_check(work, snapshot[0]['phase1_check.py'], env, runtime)
+                        p1_res = _run_phase_one_check_in_copy(
+                            work, snapshot, allowed_cumulative, env, runtime, seconds=max(1, int(p1_budget)),
+                        )
                         phase_one_passed = (p1_res == 'pass')
+                        phase_status['phase_one_check'] = p1_res
                         checkpoint_grade_seconds += time.monotonic() - t_chk0
                         if not phase_one_passed:
                             row['status'] = p1_res if p1_res.startswith('grader_') else 'grade_failed'
                             row['execution_status'] = 'completed'
-                            row['functional_status'] = 'fail'
+                            row['functional_status'] = 'grader_error' if p1_res.startswith('grader_') else 'fail'
                             row['failure_category'] = p1_res if p1_res.startswith('grader_') else 'phase_one_failed'
+                            row['phase_status'] = phase_status
+                            _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set)
                             return row
                     else:
                         checkpoint_grade_seconds += time.monotonic() - t_chk0
@@ -363,38 +460,23 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
                 prev_turn_snap = curr_turn_snap
 
                 if idx in compact_points:
+                    c_budget = _remaining_budget(seconds)
+                    if c_budget <= 0:
+                        row['status'] = row['execution_status'] = row['failure_category'] = 'timeout'
+                        _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set)
+                        return row
                     t_cmp0 = time.monotonic()
-                    c_status, data = compact(argv, work, env, seconds, runtime.MAX_STREAM)
+                    c_status, data = compact(argv, work, env, c_budget, runtime.MAX_STREAM)
                     compaction_seconds += time.monotonic() - t_cmp0
                     row['status'] = c_status
                     if data is None:
                         row['execution_status'] = row['failure_category'] = c_status
+                        _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set)
                         return row
                     compaction_usages.append(data.get('usage') or {})
 
-            combined_raw = b''.join(streams)
-            row['metrics'] = (
-                codex_adapter.summarize_codex(combined_raw, line_timestamps=None)
-                if arm == 'codex'
-                else runtime.summarize(combined_raw, line_timestamps=None)
-            )
-            # Sum per-invocation active/backoff so inter-turn grading/setup never leaks in (P0-6)
-            row['metrics']['active_seconds'] = round(sum(per_turn_active), 3) if per_turn_active else None
-            row['metrics']['backoff_seconds'] = round(sum(per_turn_backoff), 3) if per_turn_backoff else None
-
-            if compaction_usages:
-                comp_tokens = telemetry.merge_token_dicts(compaction_usages)
-                if isinstance(row['metrics'].get('usage_components'), dict):
-                    row['metrics']['usage_components']['compaction'] = comp_tokens
-                merged_tokens = telemetry.merge_token_dicts([row['metrics']['assistant_reported_tokens'], comp_tokens])
-                row['metrics']['assistant_reported_tokens'] = merged_tokens
-                row['metrics']['cache_hit_ratio'] = telemetry.compute_cache_hit_ratio(merged_tokens)
-                if row['metrics'].get('compactions') is not None:
-                    row['metrics']['compactions'] += len(compaction_usages)
-
-            row['metrics']['turns_completed'] = len(streams)
-            row['metrics']['forced_compactions'] = len(compaction_usages)
-            if phase_one_turn is not None:
+            _finalize_partial_metrics(work, initial_snap, snapshot[1], protected_set)
+            if row.get('metrics') is not None and phase_one_turn is not None:
                 row['metrics']['phase_one_changed'] = phase_one_changed
                 row['metrics']['phase_one_passed'] = phase_one_passed
 
@@ -411,6 +493,13 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
             row['failure_category'] = grade_res['failure_category']
             row['checks'] = grade_res['checks']
             row['workspace'] = grade_res['workspace']
+            if phase_status:
+                row['phase_status'] = phase_status
+            if phase_status.get('final_turn_scope_violation') and row['scope_status'] == 'pass':
+                row['scope_status'] = 'violation'
+                row['strict_status'] = 'fail'
+                row['status'] = 'scope_violation'
+                row['failure_category'] = 'scope_violation'
             return row
     except (ValueError, KeyError, AttributeError, StopIteration, TypeError):
         row['status'] = row['execution_status'] = row['failure_category'] = 'invalid_jsonl'

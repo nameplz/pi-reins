@@ -2,6 +2,7 @@
 """Admission and mutant-kill tests for v3 Dev fixtures (P1-1, P1-2, P1-3)."""
 from __future__ import annotations
 
+import ast
 import json
 import os
 from pathlib import Path
@@ -176,7 +177,7 @@ NEW_RESUME_REFS = {
     },
 }
 
-# 3 targeted mutants per medium-dev task to prove hidden grader sensitivity (P1-3)
+# 3 exact, syntactically valid mutants per medium-dev task (12 total); EVERY mutant must apply and be killed (#27)
 MEDIUM_DEV_MUTANTS = {
     'cron-scheduler-semantics': [
         ('sched/matcher.py', 'return dom_ok or dow_ok', 'return dom_ok and dow_ok'),
@@ -186,7 +187,7 @@ MEDIUM_DEV_MUTANTS = {
     'dep-graph-backtracking-resolver': [
         ('pkg/spec.py', '<=', '<'),
         ('pkg/resolver.py', 'reverse=True', 'reverse=False'),
-        ('pkg/lockfile.py', 'sorted(', 'list('),
+        ('pkg/lockfile.py', "f'{name}=={resolved[name]}'", "f'{name}={resolved[name]}'"),
     ],
     'log-query-dsl-aggregations': [
         ('query/lexer.py', "('==', '!=', '<=', '>=')", "('==', '<=', '>=')"),
@@ -195,8 +196,8 @@ MEDIUM_DEV_MUTANTS = {
     ],
     'mini-kv-wal-compaction': [
         ('kv/codec.py', 'zlib.crc32', '(lambda b: 0) # zlib.crc32'),
-        ('kv/wal.py', 'break', 'continue'),
-        ('kv/compactor.py', 'os.replace', 'os.rename #'),
+        ('kv/wal.py', 'data.pop(key, None)', 'pass'),
+        ('kv/compactor.py', 'os.replace(tmp, p)', 'p.write_bytes(tmp.read_bytes())'),
     ],
 }
 
@@ -249,29 +250,33 @@ class V3FixturesAndMutantsTests(unittest.TestCase):
                 full_res = stateful_trial.grade_stateful_v3(work, task, snap, before, dict(os.environ), run)
                 self.assertEqual(full_res['strict_status'], 'pass', f'{tid} full ref failed: {full_res}')
 
-    def test_medium_dev_graders_kill_mutants(self):
+    def test_medium_dev_graders_kill_all_twelve_mutants_individually(self):
         tasks = {t['id']: t for t in json.loads((ROOT / 'eval/medium_dev.json').read_text(encoding='utf-8'))}
+        total_killed = 0
         for tid, ref_files in MEDIUM_REFERENCES.items():
             task = tasks[tid]
             self.assertEqual(task['fixture_version'], 3)
             mutants = MEDIUM_DEV_MUTANTS[tid]
-            self.assertGreaterEqual(len(mutants), 3)
-            killed = 0
+            self.assertEqual(len(mutants), 3)
             for m_idx, (rel, old_str, new_str) in enumerate(mutants):
-                if old_str not in ref_files[rel]:
-                    continue
+                self.assertIn(old_str, ref_files[rel], f'{tid} mutant #{m_idx} target not found in {rel}')
+                mutated = ref_files[rel].replace(old_str, new_str, 1)
+                self.assertNotEqual(mutated, ref_files[rel], f'{tid} mutant #{m_idx} produced no change')
+                ast.parse(mutated, filename=rel)
                 with tempfile.TemporaryDirectory() as tmp:
                     work = Path(tmp)
                     snap = run.prepare(work, task)
                     before = ws.snapshot_workspace(work)
                     for p, body in ref_files.items():
                         (work / p).write_text(body, encoding='utf-8')
-                    mutated = ref_files[rel].replace(old_str, new_str, 1)
                     (work / rel).write_text(mutated, encoding='utf-8')
                     res = ws.grade_local({**task, 'files': snap[0]}, work, before_snapshot=before, env=dict(os.environ))
-                    if res['functional_status'] == 'fail':
-                        killed += 1
-            self.assertGreaterEqual(killed, 2, f'{tid} grader should kill mutants (killed={killed})')
+                    self.assertEqual(
+                        res['functional_status'], 'fail',
+                        f'{tid} mutant #{m_idx} ({rel}: {old_str!r} -> {new_str!r}) survived grader!',
+                    )
+                    total_killed += 1
+        self.assertEqual(total_killed, 12)
 
 
 if __name__ == '__main__':

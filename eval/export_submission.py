@@ -1,18 +1,36 @@
 #!/usr/bin/env python3
-"""Atomic per-slot submission export, SHA-256 verification, receipt logging, and safe cleanup (P2-1)."""
+"""Atomic per-slot submission export, exclusive temp file, fsynced receipt-before-delete, and safe cleanup (#14)."""
 from __future__ import annotations
 
 import argparse
 import datetime
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import plan as plan_mod
+
+MAX_BYTES = plan_mod.MAX_SUBMISSION_BYTES
+
+
+def _write_receipt_fsync(receipt_path: Path, receipt: dict[str, Any]) -> None:
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    with receipt_path.open('a', encoding='utf-8') as handle:
+        handle.write(json.dumps(receipt, allow_nan=False) + '\n')
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _publish_exclusive(part_path: Path, final_path: Path) -> None:
+    """Publish part_path to final_path without ever clobbering an existing file."""
+    os.link(part_path, final_path)
+    part_path.unlink(missing_ok=True)
 
 
 def export_local_submission(
@@ -23,62 +41,75 @@ def export_local_submission(
     task: str,
     repetition: int,
     arm: str,
+    plan_hash: str | None = None,
+    slot_index: int | None = None,
     receipt_path: Path | None = None,
     remove_source: bool = False,
 ) -> dict[str, Any]:
-    """Copy a submission tar via .part, verify SHA-256, atomically publish, write receipt, then optionally clean source."""
+    """Copy submission via exclusive temp file, verify SHA-256, non-clobber publish, fsync receipt, then clean source."""
     expected_name = plan_mod.expected_submission_filename(task, repetition, arm)
     src_tar = Path(src_tar)
     if src_tar.is_symlink() or not src_tar.is_file():
         raise ValueError(f'source submission missing or symlink: {src_tar}')
     if src_tar.name != expected_name:
         raise ValueError(f'source filename {src_tar.name!r} does not match expected {expected_name!r}')
+    src_size = src_tar.stat().st_size
+    if src_size <= 0 or src_size > MAX_BYTES:
+        raise ValueError(f'source submission size {src_size} out of bounds')
 
     dest_dir = Path(dest_dir)
+    if dest_dir.is_symlink():
+        raise ValueError(f'destination directory is a symlink: {dest_dir}')
     dest_dir.mkdir(parents=True, exist_ok=True)
     final_path = dest_dir / expected_name
-    part_path = dest_dir / f'.{expected_name}.part'
 
     if final_path.exists() or final_path.is_symlink():
         raise FileExistsError(f'destination submission already exists: {final_path}')
 
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{expected_name}.', suffix='.part', dir=dest_dir)
+    part_path = Path(tmp_name)
     try:
-        shutil.copyfile(src_tar, part_path)
+        with os.fdopen(fd, 'wb') as out, src_tar.open('rb') as src:
+            shutil.copyfileobj(src, out)
+            out.flush()
+            os.fsync(out.fileno())
+        size_bytes = part_path.stat().st_size
+        if size_bytes <= 0 or size_bytes > MAX_BYTES:
+            raise ValueError(f'copied submission size {size_bytes} out of bounds')
         actual_sha = plan_mod.sha256_file(part_path)
         if actual_sha != expected_sha256:
             raise ValueError(
                 f'exported submission SHA-256 mismatch for {expected_name}: '
                 f'expected {expected_sha256}, got {actual_sha}'
             )
-        size_bytes = part_path.stat().st_size
-        part_path.replace(final_path)
+        _publish_exclusive(part_path, final_path)
     except BaseException:
         part_path.unlink(missing_ok=True)
         raise
 
-    cleaned = False
-    if remove_source:
-        # Remove source ONLY after final_path is atomically published and SHA-verified
-        if plan_mod.sha256_file(final_path) != expected_sha256:
-            raise RuntimeError('post-publish SHA-256 verification failed; aborting source cleanup')
-        src_tar.unlink()
-        cleaned = True
-
     receipt: dict[str, Any] = {
         'type': 'export_receipt',
+        'plan_hash': plan_hash,
+        'slot_index': slot_index,
         'task': task,
         'repetition': repetition,
         'arm': arm,
         'submission': expected_name,
         'sha256': actual_sha,
         'bytes': size_bytes,
-        'source_cleaned': cleaned,
+        'source_cleaned': False,
         'exported_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
+    # Write & fsync receipt BEFORE deleting source (#14)
     if receipt_path is not None:
-        receipt_path.parent.mkdir(parents=True, exist_ok=True)
-        with receipt_path.open('a', encoding='utf-8') as handle:
-            handle.write(json.dumps(receipt, allow_nan=False) + '\n')
+        _write_receipt_fsync(receipt_path, receipt)
+
+    if remove_source:
+        if plan_mod.sha256_file(final_path) != expected_sha256:
+            raise RuntimeError('post-publish SHA-256 verification failed; aborting source cleanup')
+        src_tar.unlink()
+        receipt['source_cleaned'] = True
+
     return receipt
 
 
@@ -91,53 +122,59 @@ def export_docker_submission(
     task: str,
     repetition: int,
     arm: str,
+    plan_hash: str | None = None,
+    slot_index: int | None = None,
     receipt_path: Path | None = None,
     remove_remote: bool = True,
 ) -> dict[str, Any]:
-    """Stream a submission tar out of a Docker container, verify SHA-256, publish atomically, then clean remote."""
+    """Stream submission tar from Docker container via exclusive temp file, verify SHA & path, fsync receipt, then clean."""
     expected_name = plan_mod.expected_submission_filename(task, repetition, arm)
+    remote_posix = PurePosixPath(remote_path)
+    if not remote_posix.is_absolute() or '..' in remote_posix.parts or remote_posix.name != expected_name:
+        raise ValueError(f'remote_path {remote_path!r} does not match expected submission {expected_name!r}')
+
     dest_dir = Path(dest_dir)
+    if dest_dir.is_symlink():
+        raise ValueError(f'destination directory is a symlink: {dest_dir}')
     dest_dir.mkdir(parents=True, exist_ok=True)
     final_path = dest_dir / expected_name
-    part_path = dest_dir / f'.{expected_name}.part'
 
     if final_path.exists() or final_path.is_symlink():
         raise FileExistsError(f'destination submission already exists: {final_path}')
 
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{expected_name}.', suffix='.part', dir=dest_dir)
+    part_path = Path(tmp_name)
     try:
-        with part_path.open('wb') as out:
+        with os.fdopen(fd, 'wb') as out:
             proc = subprocess.run(
-                ['docker', 'exec', container, 'cat', remote_path],
+                ['docker', 'exec', container, 'sh', '-ec',
+                 'test -f "$1" && test ! -L "$1" && cat "$1"', '_', remote_path],
                 stdout=out,
                 stderr=subprocess.PIPE,
                 check=False,
             )
             if proc.returncode != 0:
                 raise RuntimeError(f'docker exec cat failed ({proc.returncode}): {proc.stderr.decode(errors="replace")}')
+            out.flush()
+            os.fsync(out.fileno())
+        size_bytes = part_path.stat().st_size
+        if size_bytes <= 0 or size_bytes > MAX_BYTES:
+            raise ValueError(f'docker export size {size_bytes} out of bounds')
         actual_sha = plan_mod.sha256_file(part_path)
         if actual_sha != expected_sha256:
             raise ValueError(
                 f'docker export SHA-256 mismatch for {expected_name}: '
                 f'expected {expected_sha256}, got {actual_sha}'
             )
-        size_bytes = part_path.stat().st_size
-        part_path.replace(final_path)
+        _publish_exclusive(part_path, final_path)
     except BaseException:
         part_path.unlink(missing_ok=True)
         raise
 
-    cleaned = False
-    if remove_remote:
-        rm = subprocess.run(
-            ['docker', 'exec', container, 'rm', '-f', remote_path],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            check=False,
-        )
-        cleaned = rm.returncode == 0
-
     receipt: dict[str, Any] = {
         'type': 'export_receipt',
+        'plan_hash': plan_hash,
+        'slot_index': slot_index,
         'container': container,
         'remote_path': remote_path,
         'task': task,
@@ -146,13 +183,21 @@ def export_docker_submission(
         'submission': expected_name,
         'sha256': actual_sha,
         'bytes': size_bytes,
-        'source_cleaned': cleaned,
+        'source_cleaned': False,
         'exported_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
     }
     if receipt_path is not None:
-        receipt_path.parent.mkdir(parents=True, exist_ok=True)
-        with receipt_path.open('a', encoding='utf-8') as handle:
-            handle.write(json.dumps(receipt, allow_nan=False) + '\n')
+        _write_receipt_fsync(receipt_path, receipt)
+
+    if remove_remote:
+        rm = subprocess.run(
+            ['docker', 'exec', container, 'rm', '-f', remote_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+        receipt['source_cleaned'] = rm.returncode == 0
+
     return receipt
 
 
@@ -166,14 +211,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--task', required=True)
     parser.add_argument('--repetition', type=int, required=True)
     parser.add_argument('--arm', required=True)
+    parser.add_argument('--plan-hash', default=None)
+    parser.add_argument('--slot-index', type=int, default=None)
     parser.add_argument('--receipt', type=Path, default=None)
-    parser.add_argument('--cleanup', action='store_true', help='Delete source tar only after verified export')
+    parser.add_argument('--cleanup', action='store_true', help='Delete source tar only after verified export and receipt sync')
     args = parser.parse_args(argv)
     if args.src:
         receipt = export_local_submission(
             args.src, args.dest_dir,
             expected_sha256=args.expected_sha256,
             task=args.task, repetition=args.repetition, arm=args.arm,
+            plan_hash=args.plan_hash, slot_index=args.slot_index,
             receipt_path=args.receipt, remove_source=args.cleanup,
         )
     elif args.container and args.remote_path:
@@ -181,6 +229,7 @@ def main(argv: list[str] | None = None) -> int:
             args.container, args.remote_path, args.dest_dir,
             expected_sha256=args.expected_sha256,
             task=args.task, repetition=args.repetition, arm=args.arm,
+            plan_hash=args.plan_hash, slot_index=args.slot_index,
             receipt_path=args.receipt, remove_remote=args.cleanup,
         )
     else:

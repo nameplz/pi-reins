@@ -91,8 +91,11 @@ def parse_retry_after_seconds(text):
 
 
 def timing_breakdown(records, line_timestamps, *, backend='pi'):
-    """Split observed stream duration into active_seconds and backoff_seconds using line arrival timestamps."""
-    if not line_timestamps or len(line_timestamps) != len(records):
+    """Split observed stream duration into active_seconds and backoff_seconds using line arrival timestamps.
+
+    Returns (None, None) when fewer than 2 events are observed (single event has no interval).
+    """
+    if not line_timestamps or len(line_timestamps) != len(records) or len(records) < 2:
         return None, None
     active = 0.0
     backoff = 0.0
@@ -142,13 +145,12 @@ def _normalize_codex_thread_usage(
 ) -> tuple[dict[str, int | None], dict[str, int | None], str, str, int]:
     """Validate and normalize per-thread cumulative usage snapshots strictly.
 
-    Returns:
-      (assistant_reported_tokens, observed_tokens, usage_status, cache_write_reporting, unmetered_turns)
+    Validates all fields before skipping 0/0, checks monotonic non-decreasing per field
+    (input, output, cached_input, cache_write_input), and never coerces missing fields to 0.
     """
     empty_tokens: dict[str, int | None] = {k: None for k in TOKEN_FIELDS}
     if not thread_snapshots:
-        status = 'missing' if turn_completed > 0 else 'missing'
-        return dict(empty_tokens), dict(empty_tokens), status, 'unavailable', turn_completed
+        return dict(empty_tokens), dict(empty_tokens), 'missing', 'unavailable', turn_completed
 
     final_snapshots: list[dict[str, Any]] = []
     unmetered_turns = 0
@@ -157,6 +159,8 @@ def _normalize_codex_thread_usage(
     for snaps in thread_snapshots.values():
         prev_in: int | None = None
         prev_out: int | None = None
+        prev_cached: int | None = None
+        prev_cwrite: int | None = None
         valid_thread_snaps: list[dict[str, Any]] = []
         for u in snaps:
             if not isinstance(u, dict) or not u:
@@ -164,29 +168,42 @@ def _normalize_codex_thread_usage(
                 continue
             inp = u.get('input_tokens')
             out = u.get('output_tokens')
+            cached = u.get('cached_input_tokens')
+            cwrite = u.get('cache_write_input_tokens')
+
+            # Validate ALL types strictly BEFORE checking 0/0!
             if not telemetry.is_nonneg_int(inp) or not telemetry.is_nonneg_int(out):
+                invalid = True
+                break
+            if cached is not None and (not telemetry.is_nonneg_int(cached) or cached > inp):
+                invalid = True
+                break
+            if cwrite is not None and not telemetry.is_nonneg_int(cwrite):
                 invalid = True
                 break
             if (inp + out) == 0:
                 unmetered_turns += 1
                 continue
-            # Check monotonic non-decreasing cumulative usage within the same thread
+
+            # Monotonic non-decreasing checks across EVERY cumulative field on the same thread
             if prev_in is not None and inp < prev_in:
                 invalid = True
                 break
             if prev_out is not None and out < prev_out:
                 invalid = True
                 break
-            cached = u.get('cached_input_tokens')
-            if cached is not None:
-                if not telemetry.is_nonneg_int(cached) or cached > inp:
-                    invalid = True
-                    break
-            cwrite = u.get('cache_write_input_tokens')
-            if cwrite is not None and not telemetry.is_nonneg_int(cwrite):
+            if prev_cached is not None and cached is not None and cached < prev_cached:
                 invalid = True
                 break
+            if prev_cwrite is not None and cwrite is not None and cwrite < prev_cwrite:
+                invalid = True
+                break
+
             prev_in, prev_out = inp, out
+            if cached is not None:
+                prev_cached = cached
+            if cwrite is not None:
+                prev_cwrite = cwrite
             valid_thread_snaps.append(u)
         if invalid:
             break
@@ -227,15 +244,12 @@ def _normalize_codex_thread_usage(
         'totalTokens': total_in_raw + out_toks,
     }
 
-    if not complete or unmetered_turns > 0:
-        usage_status = 'partial'
-    elif not has_all_cached:
+    if not complete or unmetered_turns > 0 or not has_all_cached:
         usage_status = 'partial'
     else:
         usage_status = 'complete'
 
-    reported = dict(observed) if usage_status == 'complete' else dict(observed)
-    return reported, observed, usage_status, cache_write_reporting, unmetered_turns
+    return dict(observed), dict(observed), usage_status, cache_write_reporting, unmetered_turns
 
 
 def summarize_codex(raw, *, line_timestamps=None, visible_pass=VISIBLE_PASS, allow_partial=False):
@@ -244,6 +258,7 @@ def summarize_codex(raw, *, line_timestamps=None, visible_pass=VISIBLE_PASS, all
         last_nl = raw.rfind(b'\n')
         raw = raw[:last_nl + 1] if last_nl >= 0 else b''
     records = list(parse_codex_events(raw))
+    thread_ids: list[str] = []
     thread_id = None
     assistant_messages = 0
     retries = 0
@@ -257,8 +272,11 @@ def summarize_codex(raw, *, line_timestamps=None, visible_pass=VISIBLE_PASS, all
     for idx, rec in enumerate(records):
         ev = rec['type']
         if ev == 'thread.started' and isinstance(rec.get('thread_id'), str):
-            thread_id = rec['thread_id']
-            current_thread = thread_id
+            tid = rec['thread_id']
+            if tid not in thread_ids:
+                thread_ids.append(tid)
+            thread_id = tid
+            current_thread = tid
         elif ev == 'error':
             msg = str(rec.get('message') or '')
             if msg:
@@ -285,7 +303,6 @@ def summarize_codex(raw, *, line_timestamps=None, visible_pass=VISIBLE_PASS, all
                 if msg:
                     error_messages.append((idx, msg))
 
-    # Separate terminal/unrecovered errors from transient errors that recovered before turn.completed
     unrecovered_errors = [msg for idx, msg in error_messages if idx > last_completed_idx]
     recovered_errors = [msg for idx, msg in error_messages if idx <= last_completed_idx]
     unrecovered_text = '\n'.join(unrecovered_errors)
@@ -295,7 +312,6 @@ def summarize_codex(raw, *, line_timestamps=None, visible_pass=VISIBLE_PASS, all
     any_signal = classify_provider_signal(all_error_text)
     recovered_provider_signal = classify_provider_signal('\n'.join(recovered_errors)) if recovered_errors else None
 
-    # A turn that saw a transient 429 and then completed cleanly is NOT rate_limited!
     recovered_cleanly = bool(thread_id) and turn_completed > 0 and not turn_failed and not unrecovered_errors
     if recovered_cleanly:
         provider_signal = None
@@ -306,7 +322,8 @@ def summarize_codex(raw, *, line_timestamps=None, visible_pass=VISIBLE_PASS, all
         rate_limited = provider_signal == 'quota_or_rate_limit'
         retry_after = parse_retry_after_seconds(unrecovered_text or all_error_text) if rate_limited else None
 
-    complete = bool(thread_id) and turn_completed > 0 and not turn_failed and not rate_limited
+    multiple_threads = len(thread_ids) > 1
+    complete = bool(thread_id) and not multiple_threads and turn_completed > 0 and not turn_failed and not rate_limited
 
     reported_tokens, observed_tokens, usage_status, cache_write_reporting, unmetered_turns = (
         _normalize_codex_thread_usage(
@@ -321,6 +338,7 @@ def summarize_codex(raw, *, line_timestamps=None, visible_pass=VISIBLE_PASS, all
 
     return {
         'thread_id': thread_id,
+        'unique_thread_ids': len(thread_ids),
         'complete': complete,
         'provider_signal': provider_signal,
         'recovered_provider_signal': recovered_provider_signal,
@@ -328,7 +346,7 @@ def summarize_codex(raw, *, line_timestamps=None, visible_pass=VISIBLE_PASS, all
         'retry_after_seconds': retry_after,
         'assistant_messages': assistant_messages,
         'retries': retries,
-        'compactions': None,  # Unobservable in Codex CLI JSONL
+        'compactions': None,
         'assistant_reported_tokens': reported_tokens,
         'observed_tokens': observed_tokens,
         'usage_status': usage_status,

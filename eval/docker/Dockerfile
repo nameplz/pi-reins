@@ -24,6 +24,12 @@ WORKDIR /opt/reins
 COPY eval/run.py eval/report.py eval/plan.py eval/workspace.py eval/telemetry.py eval/merge_runs.py eval/export_submission.py eval/codex_adapter.py eval/compaction_trial.py eval/external_trial.py eval/swebench_adapter.py eval/tbench_adapter.py eval/stateful_trial.py eval/pricing.json eval/compaction.json eval/tasks.json eval/maintenance.json eval/medium_dev.json eval/project.json eval/project-long.json eval/upstream.json eval/stateful.json eval/resume_after_edit.json ./eval/
 COPY eval/candidates/compaction-hint.ts eval/candidates/behavior-probe.ts eval/candidates/diff-reviewer.ts eval/candidates/contract-check.ts ./eval/candidates/
 COPY prompts/reins-verify.md ./prompts/
+# Strip hidden grading scripts and holdout splits from runner-local JSON manifests (#4)
+RUN /opt/reins-venv/bin/python3 -c "import json, pathlib; \
+  HIDDEN = {'grade', 'functional_grade', 'constraint_grade', 'reference_patch', 'test_patch'}; \
+  [p.write_text(json.dumps([{k: v for k, v in t.items() if k not in HIDDEN} for t in data if isinstance(t, dict) and t.get('split') != 'holdout'], indent=2) + '\n') \
+   for p in sorted(pathlib.Path('/opt/reins/eval').glob('*.json')) \
+   if isinstance((data := json.loads(p.read_text())), list)]"
 ENV HOME=/tmp/reins-home PI_CODING_AGENT_DIR=/tmp/reins-home/agent CODEX_HOME=/tmp/reins-home/codex PATH=/opt/reins-venv/bin:$PATH
 USER node
 CMD ["sh", "-ec", "umask 077; mkdir -p \"$PI_CODING_AGENT_DIR\" \"$CODEX_HOME\"; exec sleep infinity"]

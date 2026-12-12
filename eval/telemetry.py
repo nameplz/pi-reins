@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CommandResult partial-capture, AttemptLedger, unified tool/check telemetry, and token invariants (v3)."""
+"""CommandResult partial-capture, signal safety, AttemptLedger, unified tool/check telemetry, and token invariants (v3)."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -12,6 +12,8 @@ import selectors
 import shlex
 import signal
 import subprocess
+import sys
+import threading
 import time
 from typing import Any
 
@@ -25,14 +27,26 @@ SHELL_METACHAR_TOKENS = {'&&', '||', ';', '|', '>', '>>', '<', '2>', '2>&1', '&'
 ENV_ASSIGN_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*=.*$')
 READ_CMD_RE = re.compile(r'^\s*(?:cat|head|tail|sed\s+-n|nl)\s+(.+?)\s*$')
 
+ALLOWED_PYTHON_LAUNCHERS = frozenset({
+    'python',
+    'python3',
+    '/usr/bin/python',
+    '/usr/bin/python3',
+    '/usr/local/bin/python3',
+    '/opt/reins-venv/bin/python',
+    '/opt/reins-venv/bin/python3',
+})
+ALLOWED_PYTHON_CHECK_FLAGS = frozenset({'-B', '-u', '-s', '-S', '-E', '-I'})
+
 
 @dataclass
 class CommandResult:
-    """Bounded subprocess capture preserving all complete LF-terminated lines on timeout or output_limit."""
-    outcome: str  # 'exited' | 'timeout' | 'output_limit'
+    """Bounded subprocess capture preserving all complete LF-terminated lines + trailing bytes on timeout/signal/overflow."""
+    outcome: str  # 'exited' | 'timeout' | 'output_limit' | 'interrupted' | 'terminated'
     exit_code: int | None
     raw_lines: list[bytes] = field(default_factory=list)
     line_timestamps: list[float] = field(default_factory=list)
+    trailing_bytes: bytes = b''
     truncated_tail_bytes: int = 0
     captured_bytes: int = 0
     output_limited: bool = False
@@ -41,15 +55,27 @@ class CommandResult:
 
     @property
     def raw_bytes(self) -> bytes:
+        """Complete LF-terminated bytes (safe for JSONL streaming)."""
         if not self.raw_lines:
             return b''
         return b'\n'.join(self.raw_lines) + b'\n'
+
+    @property
+    def full_stdout(self) -> bytes:
+        """All captured bytes including any non-newline trailing output (for non-JSONL commands)."""
+        return self.raw_bytes + self.trailing_bytes
+
+    @property
+    def has_truncated_tail(self) -> bool:
+        return self.truncated_tail_bytes > 0
 
     @property
     def wall_seconds(self) -> float:
         return round(max(0.0, self.ended_at - self.started_at), 3)
 
     def as_legacy_timed_tuple(self) -> tuple[str, int | None, bytes, list[float]]:
+        if self.outcome == 'exited':
+            return self.outcome, self.exit_code, self.full_stdout, list(self.line_timestamps)
         return self.outcome, self.exit_code, self.raw_bytes, list(self.line_timestamps)
 
     def capture_summary(self) -> dict[str, Any]:
@@ -74,7 +100,7 @@ def run_command_capture(
     merge_stderr: bool = False,
     max_stream: int = MAX_STREAM_DEFAULT,
 ) -> CommandResult:
-    """Run subprocess with bounded output and timeout, preserving all complete LF lines on timeout/overflow."""
+    """Run subprocess with bounded output, timeout, and SIGINT/SIGTERM safety, preserving complete LF lines."""
     started_at = time.monotonic()
     raw_lines: list[bytes] = []
     line_timestamps: list[float] = []
@@ -83,76 +109,101 @@ def run_command_capture(
     output_limited = False
     outcome = 'exited'
     exit_code: int | None = None
+    terminated_flag = [False]
 
-    with subprocess.Popen(
-        argv,
-        cwd=cwd,
-        env=env,
-        start_new_session=True,
-        stdin=stdin if stdin is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL,
-    ) as proc:
-        try:
-            assert proc.stdout is not None
-            with selectors.DefaultSelector() as selection:
-                selection.register(proc.stdout, selectors.EVENT_READ)
-                while True:
-                    left = seconds - (time.monotonic() - started_at)
-                    if left <= 0:
-                        outcome = 'timeout'
-                        break
-                    ready = selection.select(left)
-                    if not ready:
-                        outcome = 'timeout'
-                        break
-                    chunk = os.read(proc.stdout.fileno(), 65536)
-                    if not chunk:
-                        break
-                    now = time.monotonic()
-                    remaining_budget = max_stream - captured_bytes
-                    if len(chunk) > remaining_budget:
-                        if remaining_budget > 0:
-                            pending.extend(chunk[:remaining_budget])
-                            captured_bytes += remaining_budget
-                            while True:
-                                nl = pending.find(b'\n')
-                                if nl == -1:
-                                    break
-                                raw_lines.append(bytes(pending[:nl]))
-                                line_timestamps.append(now)
-                                del pending[:nl + 1]
-                        output_limited = True
-                        outcome = 'output_limit'
-                        break
-                    captured_bytes += len(chunk)
-                    pending.extend(chunk)
+    prev_sigterm = None
+    in_main_thread = threading.current_thread() is threading.main_thread()
+
+    def _on_sigterm(_signum, _frame):
+        terminated_flag[0] = True
+
+    if in_main_thread:
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _on_sigterm)
+
+    try:
+        with subprocess.Popen(
+            argv,
+            cwd=cwd,
+            env=env,
+            start_new_session=True,
+            stdin=stdin if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT if merge_stderr else subprocess.DEVNULL,
+        ) as proc:
+            try:
+                assert proc.stdout is not None
+                with selectors.DefaultSelector() as selection:
+                    selection.register(proc.stdout, selectors.EVENT_READ)
                     while True:
-                        nl = pending.find(b'\n')
-                        if nl == -1:
+                        if terminated_flag[0]:
+                            outcome = 'terminated'
                             break
-                        raw_lines.append(bytes(pending[:nl]))
-                        line_timestamps.append(now)
-                        del pending[:nl + 1]
+                        left = seconds - (time.monotonic() - started_at)
+                        if left <= 0:
+                            outcome = 'timeout'
+                            break
+                        wait_slice = min(left, 0.25) if in_main_thread else left
+                        ready = selection.select(wait_slice)
+                        if terminated_flag[0]:
+                            outcome = 'terminated'
+                            break
+                        if not ready:
+                            if (time.monotonic() - started_at) >= seconds:
+                                outcome = 'timeout'
+                                break
+                            continue
+                        chunk = os.read(proc.stdout.fileno(), 65536)
+                        if not chunk:
+                            break
+                        now = time.monotonic()
+                        remaining_budget = max_stream - captured_bytes
+                        if len(chunk) > remaining_budget:
+                            if remaining_budget > 0:
+                                pending.extend(chunk[:remaining_budget])
+                                captured_bytes += remaining_budget
+                                while True:
+                                    nl = pending.find(b'\n')
+                                    if nl == -1:
+                                        break
+                                    raw_lines.append(bytes(pending[:nl]))
+                                    line_timestamps.append(now)
+                                    del pending[:nl + 1]
+                            output_limited = True
+                            outcome = 'output_limit'
+                            break
+                        captured_bytes += len(chunk)
+                        pending.extend(chunk)
+                        while True:
+                            nl = pending.find(b'\n')
+                            if nl == -1:
+                                break
+                            raw_lines.append(bytes(pending[:nl]))
+                            line_timestamps.append(now)
+                            del pending[:nl + 1]
 
-            if outcome == 'exited':
-                left = max(0.0, seconds - (time.monotonic() - started_at))
+                if outcome == 'exited':
+                    left = max(0.0, seconds - (time.monotonic() - started_at))
+                    try:
+                        exit_code = proc.wait(timeout=left)
+                    except subprocess.TimeoutExpired:
+                        outcome = 'timeout'
+                        exit_code = None
+            except KeyboardInterrupt:
+                outcome = 'interrupted'
+                exit_code = None
+            finally:
                 try:
-                    exit_code = proc.wait(timeout=left)
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    pass
+                try:
+                    proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
-                    outcome = 'timeout'
-                    exit_code = None
-        finally:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except PermissionError:
-                pass
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                pass
+                    pass
+    finally:
+        if in_main_thread and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
     ended_at = time.monotonic()
     return CommandResult(
@@ -160,6 +211,7 @@ def run_command_capture(
         exit_code=exit_code,
         raw_lines=raw_lines,
         line_timestamps=line_timestamps,
+        trailing_bytes=bytes(pending),
         truncated_tail_bytes=len(pending),
         captured_bytes=captured_bytes,
         output_limited=output_limited,
@@ -169,7 +221,7 @@ def run_command_capture(
 
 
 class AttemptLedger:
-    """Append-only JSONL ledger recording every attempt (including rate_limited, timeout, pack errors)."""
+    """Append-only, fsync-capable JSONL ledger recording every attempt with sanitized telemetry."""
 
     def __init__(self, path: Path | None, *, plan_hash: str | None = None):
         self.path = Path(path) if path is not None else None
@@ -177,6 +229,40 @@ class AttemptLedger:
         self._records: list[dict[str, Any]] = []
         if self.path is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+
+    def load_prior(self, prior_path: Path, expected_plan_hash: str) -> dict[int, list[dict[str, Any]]]:
+        """Load and validate prior attempt records for --resume-attempts."""
+        raw = Path(prior_path).read_bytes()
+        if raw and not raw.endswith(b'\n'):
+            raise ValueError(f'truncated prior attempts ledger: {prior_path}')
+        by_slot: dict[int, list[dict[str, Any]]] = {}
+        seen: set[tuple[int, int]] = set()
+        for line_no, line in enumerate(raw.decode('utf-8').splitlines(), start=1):
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            if rec.get('type') != 'attempt' or rec.get('plan_hash') != expected_plan_hash:
+                raise ValueError(f'prior attempts ledger mismatch at line {line_no}')
+            s_idx = rec.get('slot_index')
+            att = rec.get('attempt')
+            if type(s_idx) is not int or type(att) is not int or att < 1:
+                raise ValueError(f'invalid slot_index/attempt in prior ledger line {line_no}')
+            if (s_idx, att) in seen:
+                raise ValueError(f'duplicate attempt ({s_idx}, {att}) in prior ledger')
+            seen.add((s_idx, att))
+            by_slot.setdefault(s_idx, []).append(rec)
+            self._records.append(rec)
+        for s_idx, recs in by_slot.items():
+            nums = sorted(r['attempt'] for r in recs)
+            if nums != list(range(1, len(nums) + 1)):
+                raise ValueError(f'non-contiguous attempts for slot {s_idx} in prior ledger')
+        if self.path is not None and self.path.resolve() != Path(prior_path).resolve():
+            with self.path.open('a', encoding='utf-8') as handle:
+                for rec in self._records:
+                    handle.write(json.dumps(rec, allow_nan=False) + '\n')
+                handle.flush()
+                os.fsync(handle.fileno())
+        return by_slot
 
     def record(
         self,
@@ -188,9 +274,15 @@ class AttemptLedger:
         attempt: int,
         status: str,
         wall_seconds: float | None = None,
+        active_seconds: float | None = None,
+        backoff_seconds: float | None = None,
         retry_wait_seconds: float = 0.0,
         provider_signal: str | None = None,
         retry_after_seconds: int | None = None,
+        usage_status: str | None = None,
+        observed_tokens: dict[str, Any] | None = None,
+        assistant_reported_tokens: dict[str, Any] | None = None,
+        turns_completed: int | None = None,
         extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         entry: dict[str, Any] = {
@@ -203,9 +295,15 @@ class AttemptLedger:
             'attempt': attempt,
             'status': status,
             'wall_seconds': wall_seconds,
+            'active_seconds': active_seconds,
+            'backoff_seconds': backoff_seconds,
             'retry_wait_seconds': round(retry_wait_seconds, 3),
             'provider_signal': provider_signal,
             'retry_after_seconds': retry_after_seconds,
+            'usage_status': usage_status,
+            'observed_tokens': observed_tokens,
+            'assistant_reported_tokens': assistant_reported_tokens,
+            'turns_completed': turns_completed,
             'recorded_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
         if extra:
@@ -214,6 +312,8 @@ class AttemptLedger:
         if self.path is not None:
             with self.path.open('a', encoding='utf-8') as handle:
                 handle.write(json.dumps(entry, allow_nan=False) + '\n')
+                handle.flush()
+                os.fsync(handle.fileno())
         return entry
 
     @property
@@ -247,7 +347,6 @@ def is_nonneg_int(value: Any) -> bool:
 
 
 def _contains_shell_chaining(command: str) -> bool:
-    """Detect shell operators (||, &&, ;, |, redirections, command substitutions) outside quotes."""
     try:
         lex = shlex.shlex(command, posix=True, punctuation_chars=True)
         lex.whitespace_split = True
@@ -263,7 +362,6 @@ def _contains_shell_chaining(command: str) -> bool:
 
 
 def _unwrap_shell_command(command: str) -> tuple[list[str] | None, bool]:
-    """Parse command with shlex, unwrapping single-level `bash -lc '...'` / `sh -c '...'` safely."""
     cmd = str(command or '').strip()
     if not cmd:
         return None, False
@@ -276,7 +374,6 @@ def _unwrap_shell_command(command: str) -> tuple[list[str] | None, bool]:
     if not tokens:
         return None, False
 
-    # Unwrap at most 2 levels of shell -c / -lc wrappers
     for _ in range(2):
         if not tokens:
             return None, False
@@ -294,7 +391,6 @@ def _unwrap_shell_command(command: str) -> tuple[list[str] | None, bool]:
                 continue
         break
 
-    # Strip leading `env` and simple VAR=val assignments
     idx = 0
     if idx < len(tokens) and Path(tokens[idx]).name == 'env':
         idx += 1
@@ -305,11 +401,10 @@ def _unwrap_shell_command(command: str) -> tuple[list[str] | None, bool]:
 
 
 def classify_check_command(command: str) -> str:
-    """Classify a shell command as 'visible', 'phase_one', 'ambiguous', or 'other'.
+    """Strictly classify shell command as 'visible', 'phase_one', 'ambiguous_*', or 'other'.
 
-    Recognizes direct `python3 check.py`, `python3 -B check.py`, `./check.py`,
-    and clean `bash -lc 'python3 check.py'` wrappers. Rejects `echo ...`, `cat check.py`,
-    and chained/fallback commands like `python3 check.py || true` (returns 'ambiguous' if check.py mentioned).
+    Only allows trusted Python launchers (not python3fake or /tmp/python3) and safe flags
+    (never -O/-OO which disables assert).
     """
     raw = str(command or '').strip()
     mentions_visible = 'check.py' in raw and 'phase1_check.py' not in raw
@@ -323,8 +418,6 @@ def classify_check_command(command: str) -> str:
             return 'ambiguous_visible'
         return 'other'
 
-    exe = Path(tokens[0]).name
-    # Direct executable script: ./check.py or ./phase1_check.py
     if len(tokens) == 1:
         if tokens[0] in ('./check.py', 'check.py'):
             return 'visible'
@@ -332,15 +425,20 @@ def classify_check_command(command: str) -> str:
             return 'phase_one'
         return 'other'
 
-    # Python interpreter invocation: python / python3 / python3.x [-B] [-u] check.py
-    if exe == 'python' or exe.startswith('python3'):
+    launcher = tokens[0]
+    allowed_launchers = ALLOWED_PYTHON_LAUNCHERS | {sys.executable}
+    if launcher in allowed_launchers:
         pos = 1
         while pos < len(tokens) and tokens[pos].startswith('-'):
             flag = tokens[pos]
-            if flag in ('-B', '-u', '-s', '-S', '-E', '-I', '-O'):
+            if flag in ALLOWED_PYTHON_CHECK_FLAGS:
                 pos += 1
                 continue
-            # `-c` or `-m` is NOT direct check.py execution
+            # Disallowed flags like -O, -OO, -c, -m are NOT clean check invocations
+            if mentions_phase1:
+                return 'ambiguous_phase_one'
+            if mentions_visible:
+                return 'ambiguous_visible'
             return 'other'
         if pos == len(tokens) - 1:
             script = tokens[pos]
@@ -350,6 +448,11 @@ def classify_check_command(command: str) -> str:
                 return 'phase_one'
         return 'other'
 
+    if Path(launcher).name.startswith('python'):
+        if mentions_phase1:
+            return 'ambiguous_phase_one'
+        if mentions_visible:
+            return 'ambiguous_visible'
     return 'other'
 
 
@@ -426,9 +529,9 @@ def summarize_tools_pi(records: list[dict[str, Any]], *, visible_pass: str = VIS
             tool_completed += 1
             call_id = rec.get('toolCallId')
             meta = started_by_id.get(call_id) if isinstance(call_id, str) else None
-            if meta is None:
+            if meta is None or meta['completed']:
                 unknown_tool_results += 1
-                tool_name = rec.get('toolName') or ''
+                tool_name = rec.get('toolName') or (meta['tool_name'] if meta else '')
                 check_kind = 'other'
             else:
                 meta['completed'] = True
@@ -440,14 +543,24 @@ def summarize_tools_pi(records: list[dict[str, Any]], *, visible_pass: str = VIS
             exit_code = details.get('exitCode') if isinstance(details, dict) else None
             out_text = _extract_pi_result_text(rec)
 
+            # Detect contradiction: isError=False with non-zero exitCode
+            contradictory = (is_err is False and type(exit_code) is int and exit_code != 0)
+            if contradictory:
+                unknown_tool_results += 1
+                is_err = True
+
             if is_err is True:
                 tool_errors += 1
                 if tool_name == 'bash':
                     if type(exit_code) is int and exit_code != 0:
                         shell_nonzero_exits += 1
                     elif exit_code is None:
-                        # Pi bash tool_execution_end typically omits exitCode and sets isError=True on nonzero exit
-                        shell_nonzero_exits += 1
+                        # Pi bash end without explicit exitCode: classify as shell_nonzero_exits if command ran,
+                        # or shell_execution_errors if explicitly timed out/cancelled
+                        if any(h in out_text.lower() for h in ('timed out', 'timeout', 'cancelled', 'aborted')):
+                            shell_execution_errors += 1
+                        else:
+                            shell_nonzero_exits += 1
                     else:
                         shell_execution_errors += 1
                 else:
@@ -457,7 +570,7 @@ def summarize_tools_pi(records: list[dict[str, Any]], *, visible_pass: str = VIS
             elif is_err is not False:
                 unknown_tool_results += 1
 
-            if tool_name == 'bash' and is_err is False and visible_pass in out_text.splitlines():
+            if tool_name == 'bash' and is_err is False and not contradictory and visible_pass in out_text.splitlines():
                 marked_checks += 1
 
             if check_kind == 'visible':
@@ -465,7 +578,7 @@ def summarize_tools_pi(records: list[dict[str, Any]], *, visible_pass: str = VIS
                 has_marker = visible_pass in out_text.splitlines()
                 if has_marker:
                     visible_bucket['marker_observed'] += 1
-                if is_err is False:
+                if is_err is False and not contradictory:
                     visible_bucket['succeeded'] += 1
                     visible_exact_ok += 1
                     if has_marker:
@@ -477,7 +590,7 @@ def summarize_tools_pi(records: list[dict[str, Any]], *, visible_pass: str = VIS
                 has_marker = PHASE1_PASS in out_text.splitlines() or visible_pass in out_text.splitlines()
                 if has_marker:
                     phase1_bucket['marker_observed'] += 1
-                if is_err is False:
+                if is_err is False and not contradictory:
                     phase1_bucket['succeeded'] += 1
                     if has_marker:
                         phase1_bucket['verified_passes'] += 1
@@ -550,8 +663,14 @@ def summarize_tools_codex(records: list[dict[str, Any]], *, visible_pass: str = 
         elif ev == 'item.completed' and itype in tool_item_types:
             tool_completed += 1
             meta = started_by_id.get(item_id) if isinstance(item_id, str) else None
+            has_matching_start = meta is not None and not meta['completed']
             if meta is not None:
-                meta['completed'] = True
+                if meta['completed']:
+                    unknown_tool_results += 1
+                else:
+                    meta['completed'] = True
+            else:
+                unknown_tool_results += 1
 
             if itype == 'command_execution':
                 cmd = str(item.get('command') or (meta['command'] if meta else '') or '').strip()
@@ -560,7 +679,6 @@ def summarize_tools_codex(records: list[dict[str, Any]], *, visible_pass: str = 
                 status = item.get('status')
                 out_text = str(item.get('aggregated_output') or '')
 
-                # Determine exit/error classification strictly
                 has_int_exit = type(exit_code) is int
                 is_nonzero = has_int_exit and exit_code != 0
                 is_exec_error = (status == 'failed' and not is_nonzero) or (status == 'cancelled')
@@ -589,7 +707,8 @@ def summarize_tools_codex(records: list[dict[str, Any]], *, visible_pass: str = 
                     if not is_err and has_int_exit and exit_code == 0:
                         visible_bucket['succeeded'] += 1
                         visible_exact_ok += 1
-                        if has_marker:
+                        # Only count verified_passes when matched with item.started (prevents synthetic/unpaired completions)
+                        if has_marker and has_matching_start:
                             visible_bucket['verified_passes'] += 1
                     elif is_err:
                         visible_bucket['failed'] += 1
@@ -601,7 +720,7 @@ def summarize_tools_codex(records: list[dict[str, Any]], *, visible_pass: str = 
                         phase1_bucket['marker_observed'] += 1
                     if not is_err and has_int_exit and exit_code == 0:
                         phase1_bucket['succeeded'] += 1
-                        if has_marker:
+                        if has_marker and has_matching_start:
                             phase1_bucket['verified_passes'] += 1
                     elif is_err:
                         phase1_bucket['failed'] += 1
@@ -625,7 +744,6 @@ def summarize_tools_codex(records: list[dict[str, Any]], *, visible_pass: str = 
                     tool_errors += 1
                     non_shell_tool_errors += 1
 
-    # Count started-but-never-completed check invocations as well
     tool_incomplete = 0
     for meta in started_by_id.values():
         if not meta['completed']:
@@ -673,7 +791,6 @@ def compute_cache_hit_ratio(tokens: dict[str, Any]) -> float | None:
 
 
 def merge_token_dicts(dicts: list[dict[str, Any] | None]) -> dict[str, int | None]:
-    """Sum token dicts field-by-field; if any required non-None dict has None for a field, result is None."""
     valid = [d for d in dicts if isinstance(d, dict)]
     if not valid:
         return {k: None for k in TOKEN_FIELDS}
@@ -684,6 +801,18 @@ def merge_token_dicts(dicts: list[dict[str, Any] | None]) -> dict[str, int | Non
             merged[k] = sum(vals)
         else:
             merged[k] = None
+    return merged
+
+
+def merge_observed_lower_bound(dicts: list[dict[str, Any] | None]) -> dict[str, int | None]:
+    """Sum available non-negative integer counters per field for lower-bound observed usage."""
+    valid = [d for d in dicts if isinstance(d, dict)]
+    if not valid:
+        return {k: None for k in TOKEN_FIELDS}
+    merged: dict[str, int | None] = {}
+    for k in TOKEN_FIELDS:
+        vals = [d.get(k) for d in valid if is_nonneg_int(d.get(k))]
+        merged[k] = sum(vals) if vals else None
     return merged
 
 

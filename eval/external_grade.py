@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,6 +12,7 @@ import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from external_trial import sha256, unpack, validate_public
+import plan as plan_mod
 import pytest_results
 import run
 import swebench_contracts
@@ -18,7 +20,7 @@ import swebench_contracts
 
 def inventory(root):
     return {p.relative_to(root).as_posix(): sha256(p) for p in root.rglob('*')
-            if p.is_file() and '.git' not in p.relative_to(root).parts}
+            if p.is_file() and not p.is_symlink() and '.git' not in p.relative_to(root).parts}
 
 
 def apply(work, patch, env):
@@ -45,8 +47,15 @@ def _integrity_paths(private, task_id=None):
     return sorted(paths)
 
 
+def _remove_any(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
 def restore_workspace_tests(work, original, private, *, task_id=None, return_details=False):
-    """Remove submitted test/integrity-path edits from the scoring copy without discarding source edits."""
+    """Remove submitted test/integrity-path edits (including dir/symlink replacements) without losing source edits."""
     critical = set(_integrity_paths(private, task_id=task_id))
 
     def protected(name):
@@ -59,16 +68,26 @@ def restore_workspace_tests(work, original, private, *, task_id=None, return_det
 
     before = {k: v for k, v in inventory(original).items() if protected(k)}
     after = {k: v for k, v in inventory(work).items() if protected(k)}
-    integrity_violations = sorted(
-        k for k in critical if before.get(k) != after.get(k)
-    )
+
+    # Detect tampering on critical paths even if replaced by a directory or symlink (#23)
+    integrity_violations = []
+    for k in sorted(critical):
+        target = work / k
+        if target.is_symlink() or target.is_dir() or before.get(k) != after.get(k):
+            integrity_violations.append(k)
+
     changes = sum(before.get(k) != after.get(k) for k in before.keys() | after.keys()
                   if not k.startswith(('.pytest_cache/', '.hypothesis/')))
+    for k in integrity_violations:
+        if k not in before and k not in after:
+            changes += 1
+
     for name in after.keys() - before.keys():
-        (work / name).unlink()
+        _remove_any(work / name)
     for name, digest in before.items():
-        if digest != after.get(name):
-            dest = work / name
+        dest = work / name
+        if dest.is_symlink() or dest.is_dir() or digest != after.get(name):
+            _remove_any(dest)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(original / name, dest)
     if return_details:
@@ -81,14 +100,14 @@ def restore_workspace_tests(work, original, private, *, task_id=None, return_det
 
 
 def _run_pytest_group(work, targets, category, env, *, debug=False):
-    """Run pytest with structured node collection and return (status, failure, report_dict)."""
+    """Run pytest with trusted plugin path and strict collection/execution verification (#9)."""
     eval_dir = str(Path(__file__).resolve().parent)
     with tempfile.NamedTemporaryFile(prefix='reins-pytest-', suffix='.json', delete=False) as tf:
         report_path = Path(tf.name)
     report_path.unlink(missing_ok=True)
     try:
         py_path = env.get('PYTHONPATH', '')
-        merged_py_path = f'{py_path}:{eval_dir}' if py_path else eval_dir
+        merged_py_path = f'{eval_dir}:{py_path}' if py_path else eval_dir
         run_env = {
             **env,
             'PYTHONPATH': merged_py_path,
@@ -98,8 +117,23 @@ def _run_pytest_group(work, targets, category, env, *, debug=False):
         outcome, code, output = run.command(cmd, work, run_env, 75, merge_stderr=debug)
         report = pytest_results.read_pytest_report(report_path, planned=len(targets))
         status, failure = verdict(outcome, code, category)
-        if status == 'pass' and report.get('report_present') and report.get('collected', 0) == 0:
-            status, failure = 'grader_invalid', 'zero_tests_collected'
+
+        # Strict pytest evidence checks (#9): missing report, 0 collected, all skipped, or missing explicit nodeid -> grader_invalid
+        if outcome == 'exited':
+            if not report.get('report_present'):
+                status, failure = 'grader_invalid', 'pytest_report_missing'
+            elif report.get('collected', 0) == 0:
+                status, failure = 'grader_invalid', 'zero_tests_collected'
+            elif report.get('passed', 0) == 0 and report.get('failed', 0) == 0 and report.get('errors', 0) == 0 and report.get('skipped', 0) > 0:
+                status, failure = 'grader_invalid', 'all_tests_skipped'
+            else:
+                collected_set = set(report.get('collected_nodeids', []))
+                explicit_targets = [t for t in targets if '::' in t]
+                missing_nodes = [t for t in explicit_targets if not any(c == t or c.startswith(t + '[') for c in collected_set)]
+                if missing_nodes:
+                    report['missing_nodeids'] = missing_nodes
+                    status, failure = 'grader_invalid', 'expected_nodes_missing'
+
         if status != 'pass' and debug:
             print(output.decode(errors='replace')[-3500:], file=sys.stderr)
         return status, failure, report
@@ -107,41 +141,58 @@ def _run_pytest_group(work, targets, category, env, *, debug=False):
         report_path.unlink(missing_ok=True)
 
 
-def _run_checks_structured(work, checks, env, *, debug=False):
-    """Run all check groups without short-circuiting so all node failures are recorded."""
+def _run_checks_isolated(base_work, checks, env, *, apply_patches=(), debug=False):
+    """Run each check group in its own fresh sequential ScoringCopy and delete immediately after (#23, #24).
+
+    grader_invalid / grader_timeout takes highest precedence over grade_failed (#9).
+    """
     overall_status = 'pass'
     overall_failure = None
     group_reports = {}
+
     for group_name, targets, category in checks:
         if not targets:
             continue
-        st, fail, rep = _run_pytest_group(work, targets, category, env, debug=debug)
-        group_reports[group_name] = {'status': st, 'failure_category': fail, **rep}
-        if st != 'pass' and overall_status == 'pass':
-            overall_status, overall_failure = st, fail
+        with tempfile.TemporaryDirectory(prefix=f'reins-grp-{group_name}-') as tmp_dir:
+            grp_work = Path(tmp_dir) / 'w'
+            shutil.copytree(base_work, grp_work, symlinks=False)
+            patch_ok = True
+            for patch_text in apply_patches:
+                if patch_text and not apply(grp_work, patch_text, env):
+                    patch_ok = False
+                    break
+            if not patch_ok:
+                group_reports[group_name] = {'status': 'grader_invalid', 'failure_category': 'patch_apply_failed'}
+                overall_status, overall_failure = 'grader_invalid', 'patch_apply_failed'
+                continue
+            grp_env = {**env, 'PYTHONPATH': ':'.join(map(str, (grp_work, grp_work / 'src')))}
+            st, fail, rep = _run_pytest_group(grp_work, targets, category, grp_env, debug=debug)
+            group_reports[group_name] = {'status': st, 'failure_category': fail, **rep}
+            # Precedence: grader_* > grade_failed > pass
+            if st.startswith('grader_'):
+                if not overall_status.startswith('grader_'):
+                    overall_status, overall_failure = st, fail
+            elif st != 'pass' and overall_status == 'pass':
+                overall_status, overall_failure = st, fail
+
     return overall_status, overall_failure, group_reports
 
 
 def grade(work, suite, private, baseline, env, *, reference=False, debug=False, return_report=False):
+    touched = inventory(work)
+    changed = {k for k in touched.keys() | baseline.keys() if touched.get(k) != baseline.get(k)}
+    scope_violation = (not reference) and bool(changed.intersection(private.get('immutable_paths', ())))
+
     if suite == 'swebench':
-        touched = inventory(work)
-        changed = {k for k in touched.keys() | baseline.keys() if touched.get(k) != baseline.get(k)}
-        if not reference and changed.intersection(private['immutable_paths']):
-            res = ('scope_violation', 'scope_violation')
-            return (*res, {}) if return_report else res
-        if not apply(work, private['test_patch'], env):
-            res = ('grader_invalid', 'patch_apply_failed')
-            return (*res, {}) if return_report else res
-        env = {**env, 'PYTHONPATH': ':'.join(map(str, (work, work / 'src')))}
         checks = [
             ('pass_to_pass', private['pass_to_pass'], 'regression_introduced'),
             ('fail_to_pass', private['fail_to_pass'],
              'partial_fix' if changed.intersection(private['gold_files']) else 'localization_miss'),
         ]
+        status, failure, reports = _run_checks_isolated(
+            work, checks, env, apply_patches=(private['test_patch'],), debug=debug,
+        )
     else:
-        if not reference and any(inventory(work).get(k) != baseline.get(k) for k in private['immutable_paths']):
-            res = ('scope_violation', 'scope_violation')
-            return (*res, {}) if return_report else res
         grader_dir = work.parent / 'verifier'
         grader_dir.mkdir(exist_ok=True)
         for name, content in private['test_files'].items():
@@ -152,31 +203,30 @@ def grade(work, suite, private, baseline, env, *, reference=False, debug=False, 
             else:
                 (grader_dir / name).write_text(content)
         checks = [('verifier', [str(grader_dir / 'test_outputs.py')], 'test_failed')]
+        status, failure, reports = _run_checks_isolated(work, checks, env, debug=debug)
 
-    status, failure, reports = _run_checks_structured(work, checks, env, debug=debug)
+    if scope_violation and status == 'pass':
+        status, failure = 'scope_violation', 'scope_violation'
     return (status, failure, reports) if return_report else (status, failure)
 
 
 def grade_public_contract(work, private, baseline, env, *, reference=False, debug=False, return_report=False):
-    """Grade only the prompt-aligned public contract + regression checks on a clean copy of work."""
+    """Grade prompt-aligned public contract + regression checks on separate clean ScoringCopies."""
     touched = inventory(work)
     changed = {k for k in touched.keys() | baseline.keys() if touched.get(k) != baseline.get(k)}
-    if not reference and changed.intersection(private['immutable_paths']):
-        res = ('scope_violation', 'scope_violation')
-        return (*res, {}) if return_report else res
-    if private.get('test_patch') and not apply(work, private['test_patch'], env):
-        res = ('grader_invalid', 'patch_apply_failed')
-        return (*res, {}) if return_report else res
-    if not apply(work, private['public_contract_patch'], env):
-        res = ('grader_invalid', 'patch_apply_failed')
-        return (*res, {}) if return_report else res
-    env = {**env, 'PYTHONPATH': ':'.join(map(str, (work, work / 'src')))}
+    scope_violation = (not reference) and bool(changed.intersection(private.get('immutable_paths', ())))
+
+    patches = tuple(p for p in (private.get('test_patch'), private.get('public_contract_patch')) if p)
     checks = [
         ('pass_to_pass', private['pass_to_pass'], 'regression_introduced'),
         ('public_contract', private['public_contract_tests'],
          'partial_fix' if changed.intersection(private['gold_files']) else 'localization_miss'),
     ]
-    status, failure, reports = _run_checks_structured(work, checks, env, debug=debug)
+    status, failure, reports = _run_checks_isolated(
+        work, checks, env, apply_patches=patches, debug=debug,
+    )
+    if scope_violation and status == 'pass':
+        status, failure = 'scope_violation', 'scope_violation'
     return (status, failure, reports) if return_report else (status, failure)
 
 
@@ -203,6 +253,8 @@ def main():
         if (header['suite'] != args.suite or header.get('grade_mode') != 'separate'
                 or header['fixtures_sha256'] != sha256(public_path)):
             raise ValueError('submission manifest mismatch')
+        if header.get('plan_schema') == plan_mod.PLAN_SCHEMA:
+            plan_mod.validate_plan(header)
         headers = [header]
     for header in headers:
         print(json.dumps(header))
@@ -214,6 +266,11 @@ def main():
         private = json.loads((root / 'private' / (task['id'] + '.json')).read_text())
         if private['archive_sha256'] != task['archive_sha256']:
             raise ValueError('public/private archive hash mismatch')
+        # Always inject latest v3 public contract for registered Dev tasks (#23)
+        if args.suite == 'swebench' and task['id'] in swebench_contracts.PUBLIC_CONTRACTS:
+            pc_patch, pc_tests = swebench_contracts.contract_patch(task['id'])
+            private['public_contract_patch'] = pc_patch
+            private['public_contract_tests'] = pc_tests
         archive = root / 'archives' / task['archive']
         if sha256(archive) != task['archive_sha256']:
             raise ValueError('wrong pinned archive')
@@ -251,20 +308,22 @@ def main():
                     row['restored_test_paths'] = details['restored_count']
                     row['integrity_status'] = details['integrity_status']
                     row['integrity_violations'] = details['integrity_violations']
-            if args.suite == 'swebench' and private.get('public_contract_patch') and private.get('public_contract_tests'):
-                contract_work = tmp / 'contract_work'
-                shutil.copytree(work, contract_work, symlinks=False)
-                pc_status, pc_failure, pc_report = grade_public_contract(
-                    contract_work, private, baseline, env,
-                    reference=args.probe == 'reference', debug=args.debug_offline, return_report=True,
-                )
-                row['public_contract_status'] = pc_status
-                row['public_contract_failure_category'] = pc_failure
-                row['public_contract_report'] = pc_report
-            upstream_work = tmp / 'upstream_work'
-            shutil.copytree(work, upstream_work, symlinks=False)
+
+            if args.suite == 'swebench':
+                if private.get('public_contract_patch') and private.get('public_contract_tests'):
+                    pc_status, pc_failure, pc_report = grade_public_contract(
+                        work, private, baseline, env,
+                        reference=args.probe == 'reference', debug=args.debug_offline, return_report=True,
+                    )
+                    row['public_contract_status'] = pc_status
+                    row['public_contract_failure_category'] = pc_failure
+                    row['public_contract_report'] = pc_report
+                else:
+                    row['public_contract_status'] = 'not_applicable'
+                    row['public_contract_failure_category'] = None
+
             up_status, up_failure, up_report = grade(
-                upstream_work, args.suite, private, baseline, env,
+                work, args.suite, private, baseline, env,
                 reference=args.probe == 'reference', debug=args.debug_offline, return_report=True,
             )
             row['status'], row['failure_category'] = up_status, up_failure
@@ -272,10 +331,14 @@ def main():
                 row['upstream_status'] = up_status
                 row['upstream_failure_category'] = up_failure
                 row['upstream_report'] = up_report
+                # Strict status forbids passing when integrity_status == 'violation' (#10)
+                if row.get('integrity_status') == 'violation':
+                    row['strict_status'] = 'fail'
+                else:
+                    row['strict_status'] = 'pass' if up_status == 'pass' else ('ungradable' if up_status.startswith('grader_') else 'fail')
             else:
                 row['verifier_report'] = up_report
-            row.pop('submission', None)
-            row.pop('submission_sha256', None)
+            # Preserve submission identity for auditability (#10)
             print(json.dumps(row), flush=True)
 
 

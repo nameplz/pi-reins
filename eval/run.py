@@ -36,6 +36,20 @@ SUITES = {'smoke': TASKS, 'maintenance': ROOT / 'eval/maintenance.json', 'medium
 STATEFUL_SUITES = ('stateful', 'resume-after-edit')
 PLAN_HASH_KEYS = plan_mod.LEGACY_V2_PLAN_HASH_KEYS
 VALID_RESUMABLE_STATUSES = ('pass', 'grade_failed', 'scope_violation', 'submitted', 'timeout', 'ungradable')
+ALLOWED_PRIOR_STATUSES = set(VALID_RESUMABLE_STATUSES) | {
+    'rate_limited', 'pi_failed', 'codex_failed', 'invalid_jsonl', 'output_limit',
+    'submission_invalid', 'pack_enospc', 'session_mismatch', 'grader_invalid', 'grader_timeout',
+    'interrupted', 'terminated',
+}
+REQUIRED_ADMISSION_GATES = (
+    'dev_isolation',
+    'docker_image_isolation',
+    'dev_fixtures_and_mutants',
+    'contracts_and_pytest_collection',
+    'fault_injection_and_plan',
+    'dev_unit_tests',
+    'git_diff_check',
+)
 
 
 def compute_plan_hash(header):
@@ -43,34 +57,75 @@ def compute_plan_hash(header):
     return plan_mod.compute_plan_hash(header)
 
 
+def validate_admission_receipt(receipt_path, *, eval_dir, expected_plan=None):
+    """Strictly verify an offline Dev-only admission.json receipt before any OAuth/provider call (#1, #3)."""
+    receipt = json.loads(Path(receipt_path).read_text(encoding='utf-8'))
+    if not isinstance(receipt, dict):
+        raise ValueError('admission receipt must be a JSON object')
+    if receipt.get('type') != 'admission_receipt' or receipt.get('admission_schema') != 1:
+        raise ValueError('admission receipt missing valid type or admission_schema=1')
+    if receipt.get('admitted') is not True:
+        raise ValueError('admission receipt is not admitted')
+    if receipt.get('holdout_touched') is not False:
+        raise ValueError('admission receipt did not prove holdout_touched=false')
+    if receipt.get('live_model_calls') != 0:
+        raise ValueError('admission receipt did not prove live_model_calls=0')
+    gates = receipt.get('gates')
+    if not isinstance(gates, dict):
+        raise ValueError('admission receipt missing gates map')
+    for gate_name in REQUIRED_ADMISSION_GATES:
+        g = gates.get(gate_name)
+        if not isinstance(g, dict) or g.get('passed') is not True:
+            raise ValueError(f'mandatory admission gate {gate_name!r} did not pass')
+        details = g.get('details') or {}
+        if details.get('skipped') is True:
+            raise ValueError(f'mandatory admission gate {gate_name!r} was skipped')
+    current_runner = plan_mod.compute_runner_bundle_sha256(eval_dir, strict=True)
+    if receipt.get('runner_bundle_sha256') != current_runner:
+        raise ValueError('admission receipt runner_bundle_sha256 is stale or missing')
+    if expected_plan is not None:
+        if receipt.get('plan_hash') is not None and receipt.get('plan_hash') != expected_plan['plan_hash']:
+            raise ValueError('admission receipt plan_hash does not match active plan')
+        if receipt.get('grader_bundle_sha256') and expected_plan.get('grader_sha256'):
+            if receipt['grader_bundle_sha256'] != expected_plan['grader_sha256']:
+                raise ValueError('admission receipt grader_bundle_sha256 does not match active plan')
+    return receipt
+
+
 def load_resumable_state(resume_path, expected_header, scheduled, *, submission_dir=None,
-                         recover_truncated_tail=False):
+                         recover_truncated_tail=False, quarantine_corrupt=False):
     """Validate an interrupted JSONL against expected_header and return (preserved_rows, remaining_slots).
 
-    Always recalculates plan_hash from canonical fields, rejects duplicate/out-of-plan slots,
-    preserves timeout rows as terminal, and never deletes corrupt submission tars during validation.
+    Finds LF boundary on raw bytes before UTF-8 decoding (#13), recalculates plan_hash,
+    rejects unknown statuses/duplicate/out-of-plan/bad-slot rows (#6, #13), preserves
+    timeout and valid submitted/grader_invalid rows, and optionally quarantines corrupt tars.
     """
-    raw_text = Path(resume_path).read_text(encoding='utf-8')
-    if raw_text and not raw_text.endswith('\n'):
+    raw_bytes = Path(resume_path).read_bytes()
+    if raw_bytes and not raw_bytes.endswith(b'\n'):
         if not recover_truncated_tail:
             raise ValueError('resume file has truncated trailing line (pass --recover-truncated-tail to recover)')
-        last_nl = raw_text.rfind('\n')
-        raw_text = raw_text[:last_nl + 1] if last_nl >= 0 else ''
+        last_nl = raw_bytes.rfind(b'\n')
+        raw_bytes = raw_bytes[:last_nl + 1] if last_nl >= 0 else b''
+    raw_text = raw_bytes.decode('utf-8')
     raw_lines = [line for line in raw_text.splitlines() if line.strip()]
     if not raw_lines:
         raise ValueError('resume file is empty')
     prior_header = json.loads(raw_lines[0])
     if prior_header.get('type') != 'experiment':
         raise ValueError('resume file missing experiment header')
+    is_v3 = expected_header.get('plan_schema') == plan_mod.PLAN_SCHEMA
     expected_hash = compute_plan_hash(expected_header)
     recalculated_prior = compute_plan_hash(prior_header)
     stored_prior = prior_header.get('plan_hash')
+    if is_v3 and not stored_prior:
+        raise ValueError('v3 resume header missing plan_hash')
     if stored_prior is not None and stored_prior != recalculated_prior:
         raise ValueError('resume header plan_hash does not match recalculated canonical hash')
     if recalculated_prior != expected_hash:
         raise ValueError('resume plan_hash mismatch; refusing to mix incompatible runs')
 
     scheduled_keys = {(task['id'], arm, repetition) for task, arm, repetition in scheduled}
+    slot_lookup = plan_mod.schedule_lookup(expected_header) if is_v3 and expected_header.get('schedule') else None
     valid_by_slot = {}
     seen_slots = set()
     for line_no, line in enumerate(raw_lines[1:], start=2):
@@ -78,20 +133,43 @@ def load_resumable_state(resume_path, expected_header, scheduled, *, submission_
             row = json.loads(line)
         except json.JSONDecodeError as err:
             raise ValueError(f'malformed JSON in resume file line {line_no}: {err}') from err
-        slot = (row.get('task'), row.get('arm'), row.get('repetition'))
+        rep_val = row.get('repetition')
+        if type(rep_val) is not int:
+            raise ValueError(f'invalid repetition type in resume file line {line_no}: {rep_val!r}')
+        slot = (row.get('task'), row.get('arm'), rep_val)
         if slot not in scheduled_keys:
             raise ValueError(f'out-of-plan slot in resume file: {slot!r}')
+        if slot_lookup is not None and 'slot_index' in row and row['slot_index'] is not None:
+            if type(row['slot_index']) is not int or row['slot_index'] != slot_lookup[slot]:
+                raise ValueError(f'slot_index mismatch in resume file line {line_no}: {row.get("slot_index")!r}')
         if slot in seen_slots:
             raise ValueError(f'duplicate slot in resume file: {slot!r}')
         seen_slots.add(slot)
-        if row.get('status') not in VALID_RESUMABLE_STATUSES:
+        status = row.get('status')
+        if status not in ALLOWED_PRIOR_STATUSES:
+            raise ValueError(f'unknown status {status!r} in resume file line {line_no}')
+        if status not in VALID_RESUMABLE_STATUSES and status != 'grader_invalid':
             continue
-        if row.get('status') == 'submitted' and submission_dir is not None:
+        if status in ('submitted', 'grader_invalid') and submission_dir is not None:
+            sub_dir = Path(submission_dir)
+            if sub_dir.is_symlink() or not sub_dir.is_dir():
+                raise ValueError(f'submission_dir is invalid or a symlink: {sub_dir}')
             try:
-                plan_mod.validate_submission_file(row, Path(submission_dir))
+                plan_mod.validate_submission_file(row, sub_dir)
             except ValueError:
-                # Never auto-delete corrupt/missing tarballs during resume validation; re-run slot cleanly
+                if status == 'grader_invalid':
+                    continue
+                if quarantine_corrupt:
+                    sub_name = row.get('submission')
+                    if isinstance(sub_name, str) and '/' not in sub_name and '..' not in sub_name:
+                        bad_path = sub_dir / sub_name
+                        if bad_path.is_file() and not bad_path.is_symlink():
+                            q_dir = sub_dir / '.quarantine'
+                            q_dir.mkdir(exist_ok=True)
+                            bad_path.replace(q_dir / f'{sub_name}.corrupt.{os.getpid()}')
                 continue
+        elif status == 'grader_invalid':
+            continue
         valid_by_slot[slot] = row
     preserved = []
     remaining = []
@@ -381,13 +459,17 @@ def run_one(pi, agent, model, thinking, seconds, task, arm, repetition, scratch,
         checks = None
         ws_diag = None
 
-        if stream:
+        if outcome == 'exited' and capture.has_truncated_tail:
+            outcome = execution_status = 'invalid_jsonl'
+        elif stream:
             try:
                 metrics = (
                     codex_adapter.summarize_codex(stream, line_timestamps=timestamps, allow_partial=(outcome != 'exited'))
                     if arm == 'codex'
                     else summarize(stream, line_timestamps=timestamps, allow_partial=(outcome != 'exited'))
                 )
+                if isinstance(metrics, dict):
+                    metrics.pop('thread_id', None)
             except (ValueError, AttributeError, TypeError):
                 if outcome == 'exited':
                     outcome = execution_status = 'invalid_jsonl'
@@ -557,15 +639,15 @@ def main():
     parser.add_argument('--codex', default='codex', help='Codex CLI 0.174.0 executable for --candidate codex')
     parser.add_argument('--agent-dir', type=Path, help='disposable Pi agent profile directory (required unless --plan-only)')
     parser.add_argument('--codex-home', type=Path, help='disposable CODEX_HOME directory for --candidate codex')
-    parser.add_argument('--model', required=True, help='exact openai/<id> or openai-codex/<id>')
-    parser.add_argument('--thinking', choices=['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], required=True)
-    parser.add_argument('--suite', choices=SUITES, default='smoke')
-    parser.add_argument('--stock-only', action='store_true', help='observe stock behavior; no candidate runs')
-    parser.add_argument('--no-force-compact', action='store_true',
+    parser.add_argument('--model', default=None, help='exact openai/<id> or openai-codex/<id> (restored from --plan if omitted)')
+    parser.add_argument('--thinking', choices=['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], default=None)
+    parser.add_argument('--suite', choices=SUITES, default=None)
+    parser.add_argument('--stock-only', action='store_true', default=None, help='observe stock behavior; no candidate runs')
+    parser.add_argument('--no-force-compact', action='store_true', default=None,
                         help='disable forced RPC compaction in stateful/resume-after-edit suites for fair Pi vs Codex comparison')
-    parser.add_argument('--retry-rate-limit', type=int, default=0,
+    parser.add_argument('--retry-rate-limit', type=int, default=None,
                         help='max outside-trial retries when a trial hits 429/usage limit (rate_limited)')
-    parser.add_argument('--rate-limit-wait', type=int, default=60,
+    parser.add_argument('--rate-limit-wait', type=int, default=None,
                         help='minimum seconds to wait before retrying a rate_limited trial')
     parser.add_argument('--compaction-baseline', type=Path, help='completed stock-only metrics required before comparing the hint')
     parser.add_argument('--project-root', type=Path, default=ROOT, help='Git repository containing the pinned release')
@@ -574,27 +656,84 @@ def main():
     parser.add_argument('--tbench-root', type=Path, help='directory of Terminal-Bench task folders for the tbench suite')
     parser.add_argument('--manifest', type=Path, help='optional custom manifest JSON for swebench, tbench, or stateful')
     parser.add_argument('--submission-dir', type=Path, help='empty directory for external task snapshots (graded separately)')
-    parser.add_argument('--candidate', choices=['template', 'compaction_hint', 'behavior_probe', 'diff_reviewer', 'contract_check', 'codex'], default='template',
+    parser.add_argument('--candidate', choices=['template', 'compaction_hint', 'behavior_probe', 'diff_reviewer', 'contract_check', 'codex'], default=None,
                         help='candidate arm when not using --stock-only')
     parser.add_argument('--external-evidence', type=Path, help='matched independent stock failures for a gated external dev comparison')
-    parser.add_argument('--split', choices=['dev', 'holdout'], default='dev')
-    parser.add_argument('--repeats', type=int, choices=range(1, 6), default=2)
-    parser.add_argument('--seconds', type=int, default=120, help='per-invocation timeout in seconds')
+    parser.add_argument('--split', choices=['dev', 'holdout'], default=None)
+    parser.add_argument('--repeats', type=int, choices=range(1, 6), default=None)
+    parser.add_argument('--seconds', type=int, default=None, help='per-invocation timeout in seconds')
     parser.add_argument('--trial-seconds', type=int, default=None, help='optional total per-trial timeout budget in seconds')
     parser.add_argument('--output', type=Path, help='new JSONL results file (required unless --plan-only)')
-    parser.add_argument('--attempts-output', type=Path, default=None, help='optional JSONL attempt ledger recording every attempt')
+    parser.add_argument('--attempts-output', type=Path, default=None, help='JSONL attempt ledger path (defaults to <output>.attempts.jsonl)')
+    parser.add_argument('--resume-attempts', type=Path, default=None, help='prior attempts.jsonl to continue attempt numbering & retry caps')
     parser.add_argument('--plan-only', action='store_true', help='generate canonical v3 plan JSON with zero auth/model calls and exit')
     parser.add_argument('--plan-out', type=Path, default=None, help='output path for --plan-only canonical plan JSON')
-    parser.add_argument('--plan', type=Path, default=None, help='existing canonical plan.json to execute (all or --slot-index subset)')
+    parser.add_argument('--plan', type=Path, default=None, help='existing canonical plan.json to execute (restores settings if omitted)')
     parser.add_argument('--slot-index', type=str, default=None, help='slot index or list/range (e.g. "3" or "0,2-4") to run from --plan')
     parser.add_argument('--resume', type=Path, help='interrupted JSONL with matching plan_hash to preserve completed slots and continue')
     parser.add_argument('--recover-truncated-tail', action='store_true',
                         help='allow --resume to drop an incomplete final non-LF line')
+    parser.add_argument('--quarantine-corrupt', action='store_true',
+                        help='move corrupt submission tarballs into .quarantine/ before re-running on --resume')
     parser.add_argument('--admission', type=Path, default=None,
-                        help='optional offline admission.json receipt verified before OAuth/model checks')
+                        help='offline Dev-only admission.json receipt (required for live execution)')
     parser.add_argument('--https-proxy', help='optional isolation-provided HTTP CONNECT proxy URL, without credentials')
     parser.add_argument('--confirm-isolated-and-authorized', action='store_true')
     args = parser.parse_args()
+
+    # Restore settings from --plan when omitted on CLI; reject explicit conflicts (#29)
+    loaded_plan = None
+    if args.plan is not None:
+        try:
+            loaded_plan = plan_mod.load_plan(args.plan)
+        except (OSError, ValueError, TypeError) as err:
+            parser.error(f'invalid --plan: {err}')
+        plan_arms = loaded_plan['arms']
+        plan_stock_only = (plan_arms == ['stock'])
+        plan_candidate = 'template' if plan_stock_only else plan_arms[1]
+        plan_no_compact = (loaded_plan.get('force_compact') is False)
+        rp = loaded_plan.get('retry_policy') or {}
+        defaults_from_plan = {
+            'model': loaded_plan['model'],
+            'thinking': loaded_plan['thinking'],
+            'suite': loaded_plan['suite'],
+            'split': loaded_plan['split'],
+            'repeats': loaded_plan['repeats'],
+            'seconds': loaded_plan['seconds_per_invocation'],
+            'trial_seconds': loaded_plan.get('trial_seconds'),
+            'stock_only': plan_stock_only,
+            'candidate': plan_candidate,
+            'no_force_compact': plan_no_compact,
+            'retry_rate_limit': rp.get('retry_rate_limit', 0),
+            'rate_limit_wait': rp.get('rate_limit_wait', 60),
+        }
+        for key, pval in defaults_from_plan.items():
+            cur = getattr(args, key)
+            if cur is None:
+                setattr(args, key, pval)
+            elif cur != pval:
+                parser.error(f'--{key.replace("_", "-")} ({cur!r}) conflicts with --plan ({pval!r})')
+    else:
+        if args.model is None or args.thinking is None:
+            parser.error('--model and --thinking are required unless --plan is supplied')
+        if args.suite is None:
+            args.suite = 'smoke'
+        if args.split is None:
+            args.split = 'dev'
+        if args.repeats is None:
+            args.repeats = 2
+        if args.seconds is None:
+            args.seconds = 120
+        if args.stock_only is None:
+            args.stock_only = False
+        if args.no_force_compact is None:
+            args.no_force_compact = False
+        if args.candidate is None:
+            args.candidate = 'template'
+        if args.retry_rate_limit is None:
+            args.retry_rate_limit = 0
+        if args.rate_limit_wait is None:
+            args.rate_limit_wait = 60
 
     if args.plan_only:
         if args.plan_out is None:
@@ -602,6 +741,8 @@ def main():
     else:
         if not args.confirm_isolated_and_authorized:
             parser.error('run only in an isolated environment with explicit permission to use the subscription')
+        if args.admission is None:
+            parser.error('--admission <admission.json> is required for live execution')
         if args.agent_dir is None:
             parser.error('--agent-dir is required unless --plan-only is set')
         if args.output is None:
@@ -616,6 +757,10 @@ def main():
         parser.error('--upstream-root is required for the upstream suite')
     external = args.suite in ('swebench', 'tbench')
     codex_mode = not args.stock_only and args.candidate == 'codex'
+    if args.suite == 'compaction' and codex_mode:
+        parser.error('--candidate codex is not supported on the Pi RPC compaction suite')
+    if not args.stock_only and args.candidate == 'compaction_hint' and args.suite not in ('compaction', *STATEFUL_SUITES):
+        parser.error('--candidate compaction_hint is only supported on compaction and stateful suites')
     if codex_mode:
         try:
             codex_adapter.validate_codex_effort(args.thinking)
@@ -661,15 +806,10 @@ def main():
         if not valid_proxy:
             parser.error('proxy must be http://host:port with no credentials or extra URL components')
 
-    # Verify offline admission receipt BEFORE any OAuth or model check (P2-5)
+    # Verify offline admission receipt BEFORE any OAuth or model check (#1, #3)
     if args.admission is not None:
         try:
-            receipt = json.loads(args.admission.read_text(encoding='utf-8'))
-            if not isinstance(receipt, dict) or receipt.get('admitted') is not True:
-                raise ValueError('admission receipt is not admitted')
-            current_bundle = plan_mod.compute_runner_bundle_sha256(ROOT / 'eval')
-            if receipt.get('runner_bundle_sha256') and receipt['runner_bundle_sha256'] != current_bundle:
-                raise ValueError('admission receipt runner_bundle_sha256 is stale')
+            validate_admission_receipt(args.admission, eval_dir=ROOT / 'eval', expected_plan=loaded_plan)
         except (OSError, ValueError, TypeError) as err:
             parser.error(f'invalid --admission receipt: {err}')
 
@@ -787,6 +927,8 @@ def main():
         candidate_sha256=candidate_sha,
         scope_policy_sha256=ws.scope_policy_sha256(),
         eval_dir=ROOT / 'eval',
+        grader_sha256=(loaded_plan['grader_sha256'] if loaded_plan is not None else None),
+        environment=(loaded_plan['environment'] if loaded_plan is not None else None),
         stock_only=args.stock_only,
         candidate=candidate,
     )
@@ -796,11 +938,11 @@ def main():
         print(json.dumps({'plan_hash': canonical_plan['plan_hash'], 'planned_runs': canonical_plan['planned_runs']}))
         return 0
 
-    if args.plan is not None:
+    if loaded_plan is not None:
         try:
-            loaded_plan = plan_mod.load_plan(args.plan)
+            plan_mod.verify_role_bundle(loaded_plan, ROOT / 'eval', role='runner')
             if loaded_plan['plan_hash'] != canonical_plan['plan_hash']:
-                raise ValueError(f'CLI arguments do not match --plan hash ({loaded_plan["plan_hash"]})')
+                raise ValueError(f'CLI arguments or fixtures do not match --plan hash ({loaded_plan["plan_hash"]})')
             canonical_plan = loaded_plan
         except (OSError, ValueError, TypeError) as err:
             parser.error(f'invalid --plan: {err}')
@@ -875,8 +1017,10 @@ def main():
             if codex_version != codex_adapter.CODEX_VERSION_FULL:
                 parser.error(f'expected Codex {codex_adapter.CODEX_VERSION_FULL}, got {codex_version!r}')
             c_auth = command([codex_bin, 'login', 'status'], scratch, codex_env, 15, merge_stderr=True)
-            if c_auth[:2] != ('exited', 0) or 'logged in' not in c_auth[2].decode(errors='replace').lower():
-                parser.error('Codex CLI is not logged in inside --codex-home')
+            auth_text = c_auth[2].decode(errors='replace').lower() if c_auth[:2] == ('exited', 0) else ''
+            if (c_auth[:2] != ('exited', 0) or 'logged in' not in auth_text
+                    or not any(tok in auth_text for tok in ('chatgpt', 'oauth', 'subscription'))):
+                parser.error('Codex CLI is not logged in with ChatGPT OAuth subscription inside --codex-home')
 
         header = dict(canonical_plan)
         header.update({
@@ -909,11 +1053,19 @@ def main():
                     args.resume, header, scheduled,
                     submission_dir=args.submission_dir if external else None,
                     recover_truncated_tail=args.recover_truncated_tail,
+                    quarantine_corrupt=args.quarantine_corrupt,
                 )
             except (OSError, ValueError, KeyError, TypeError) as err:
                 parser.error(f'cannot resume from {args.resume}: {err}')
 
-        ledger = telemetry.AttemptLedger(args.attempts_output, plan_hash=header['plan_hash'])
+        attempts_path = args.attempts_output or args.output.with_suffix(args.output.suffix + '.attempts.jsonl')
+        ledger = telemetry.AttemptLedger(attempts_path, plan_hash=header['plan_hash'])
+        prior_attempts_by_slot = {}
+        if args.resume_attempts is not None:
+            try:
+                prior_attempts_by_slot = ledger.load_prior(args.resume_attempts, header['plan_hash'])
+            except (OSError, ValueError, TypeError) as err:
+                parser.error(f'cannot load --resume-attempts {args.resume_attempts}: {err}')
 
         with args.output.open('x', encoding='utf-8') as report:
             def emit(row):
@@ -947,10 +1099,11 @@ def main():
 
             for task, arm, repetition in to_run:
                 s_idx = slot_index_map[(task['id'], arm, repetition)]
-                attempts = 0
-                slot_attempts = []
+                slot_attempts = list(prior_attempts_by_slot.get(s_idx, []))
+                prior_rl_retries = sum(1 for a in slot_attempts if a.get('status') == 'rate_limited')
+                attempts = prior_rl_retries
                 while True:
-                    attempt_num = attempts + 1
+                    attempt_num = len(slot_attempts) + 1
                     row = execute_trial(task, arm, repetition, s_idx)
                     row['slot_index'] = s_idx
                     wait_s = 0.0
@@ -960,6 +1113,7 @@ def main():
                             args.rate_limit_wait,
                             (row.get('metrics') or {}).get('retry_after_seconds') or 0,
                         ))
+                    m = row.get('metrics') or {}
                     rec = ledger.record(
                         slot_index=s_idx,
                         task=task['id'],
@@ -968,9 +1122,15 @@ def main():
                         attempt=attempt_num,
                         status=row['status'],
                         wall_seconds=row.get('wall_seconds') or row.get('pi_seconds'),
+                        active_seconds=row.get('active_seconds'),
+                        backoff_seconds=row.get('backoff_seconds'),
                         retry_wait_seconds=wait_s,
-                        provider_signal=(row.get('metrics') or {}).get('provider_signal'),
-                        retry_after_seconds=(row.get('metrics') or {}).get('retry_after_seconds'),
+                        provider_signal=m.get('provider_signal'),
+                        retry_after_seconds=m.get('retry_after_seconds'),
+                        usage_status=row.get('usage_status') or m.get('usage_status'),
+                        observed_tokens=m.get('observed_tokens'),
+                        assistant_reported_tokens=m.get('assistant_reported_tokens'),
+                        turns_completed=m.get('turns_completed'),
                     )
                     slot_attempts.append(rec)
                     if will_retry:

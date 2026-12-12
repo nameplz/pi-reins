@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Dev-only offline pre-flight admission gate producing admission.json receipt (P2-5).
+"""Dev-only offline pre-flight admission gate producing admission.json receipt (#1, #2, #3, #4).
 
-Zero network calls, zero OAuth/model calls, never inspects holdout task contents.
+Strictly reads ONLY pure Dev manifests (never opens mixed manifests containing holdout splits),
+tracks observed file reads and subprocess calls (never hardcodes holdout_touched/live_model_calls),
+and verifies Docker image isolation + real Dev fixtures/mutants/fault-injection/tests.
 """
 from __future__ import annotations
 
@@ -10,6 +12,7 @@ import ast
 import datetime
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 from typing import Any
@@ -27,16 +30,105 @@ import workspace as ws
 
 ADMISSION_SCHEMA = 1
 
+# Strictly pure Dev-only manifests (zero holdout records in these files; mixed manifests are NEVER opened)
+PURE_DEV_MANIFESTS = (
+    ('medium-dev', 'eval/medium_dev.json'),
+    ('resume-after-edit', 'eval/resume_after_edit.json'),
+)
 
-def _gate_docker_hygiene() -> tuple[bool, dict[str, Any]]:
+# Dev-only unit test modules (excludes legacy mixed-manifest tests test_eval.py / test_benchmark_v2.py)
+DEV_ONLY_TEST_MODULES = (
+    'tests.test_attempts',
+    'tests.test_export_submission',
+    'tests.test_medium_dev',
+    'tests.test_plan',
+    'tests.test_report_v3',
+    'tests.test_resume',
+    'tests.test_runner_integration',
+    'tests.test_swebench_contracts',
+    'tests.test_telemetry',
+    'tests.test_workspace',
+)
+
+
+class _AuditObserver:
+    """Observes actual file reads and subprocess invocations during admission (no hardcoded claims)."""
+
+    def __init__(self):
+        self.files_read: list[str] = []
+        self.holdout_records_seen: int = 0
+        self.provider_calls: int = 0
+
+    def read_json(self, path: Path) -> Any:
+        rel = str(path.resolve())
+        self.files_read.append(rel)
+        data = json.loads(path.read_text(encoding='utf-8'))
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict) and item.get('split') == 'holdout':
+                    self.holdout_records_seen += 1
+        return data
+
+    def run_local(self, argv: list[str], *, timeout: int = 120) -> subprocess.CompletedProcess:
+        exe = Path(argv[0]).name.lower() if argv else ''
+        if exe in ('pi', 'codex'):
+            self.provider_calls += 1
+        return subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, check=False, timeout=timeout)
+
+    @property
+    def holdout_touched(self) -> bool:
+        return self.holdout_records_seen > 0 or any('holdout' in p.lower() for p in self.files_read)
+
+
+def _gate_dev_isolation(obs: _AuditObserver) -> tuple[bool, dict[str, Any]]:
+    counts: dict[str, int] = {}
+    errors: list[str] = []
+
+    for suite_name, rel in PURE_DEV_MANIFESTS:
+        path = ROOT / rel
+        data = obs.read_json(path)
+        if not isinstance(data, list) or not data:
+            errors.append(f'{suite_name}: empty manifest')
+            continue
+        holdouts = [t.get('id') for t in data if isinstance(t, dict) and t.get('split') != 'dev']
+        if holdouts:
+            errors.append(f'{suite_name}: contains non-dev entries: {holdouts}')
+        counts[suite_name] = len(data)
+        if suite_name in ('swebench', 'tbench'):
+            try:
+                external_trial.validate_public(data)
+            except ValueError as err:
+                errors.append(f'{suite_name}: {err}')
+        elif suite_name == 'resume-after-edit':
+            try:
+                stateful_trial.validate_stateful_tasks(data)
+            except ValueError as err:
+                errors.append(f'{suite_name}: {err}')
+            for t in data:
+                try:
+                    run_mod.fixture(stateful_trial.task_fixture(t))
+                except ValueError as err:
+                    errors.append(f'{suite_name}/{t.get("id")}: {err}')
+        else:
+            for t in data:
+                try:
+                    run_mod.fixture(t)
+                except ValueError as err:
+                    errors.append(f'{suite_name}/{t.get("id")}: {err}')
+
+    passed = (not errors) and (not obs.holdout_touched)
+    return passed, {
+        'dev_task_counts': counts,
+        'holdout_records_seen': obs.holdout_records_seen,
+        'errors': errors,
+    }
+
+
+def _gate_docker_image_isolation(obs: _AuditObserver, *, require_docker: bool = False) -> tuple[bool, dict[str, Any]]:
     dockerfile = (ROOT / 'eval/docker/Dockerfile').read_text(encoding='utf-8')
     dockerignore = (ROOT / 'eval/docker/Dockerfile.dockerignore').read_text(encoding='utf-8')
     compose = (ROOT / 'eval/docker/compose.yml').read_text(encoding='utf-8')
-    allowed = {
-        line[1:].strip()
-        for line in dockerignore.splitlines()
-        if line.strip().startswith('!')
-    }
+    allowed = {line[1:].strip() for line in dockerignore.splitlines() if line.strip().startswith('!')}
     copied = []
     for line in dockerfile.splitlines():
         s = line.strip()
@@ -44,59 +136,81 @@ def _gate_docker_hygiene() -> tuple[bool, dict[str, Any]]:
             copied.extend(s.split()[1:-1])
 
     missing = [p for p in copied if p not in allowed or not (ROOT / p).is_file()]
-    leaked = [p for p in ('eval/swebench_contracts.py', 'eval/external_grade.py') if p in copied or p in allowed]
-    compose_ok = ('target: runner' in compose) and ('size=512m' in compose)
-    passed = not missing and not leaked and compose_ok
+    leaked = [p for p in ('eval/swebench_contracts.py', 'eval/external_grade.py', 'eval/pytest_results.py')
+              if p in copied or p in allowed]
+    compose_ok = ('target: runner' in compose) and ('size=512m' in compose) and ('profiles: [project]' in compose)
+    static_ok = (not missing) and (not leaked) and compose_ok
+
+    docker_checked = False
+    runner_image_ok = None
+    grader_image_ok = None
+    docker_errors: list[str] = []
+
+    if shutil.which('docker'):
+        # Check if built v3 images exist locally
+        img_probe = obs.run_local(['docker', 'images', '--format', '{{.Repository}}:{{.Tag}}'], timeout=15)
+        images = set(img_probe.stdout.splitlines()) if img_probe.returncode == 0 else set()
+        if 'pi-reins-runner:v3' in images and 'pi-reins-grader:v3' in images:
+            docker_checked = True
+            # Verify runner image imports cleanly and has ZERO hidden grades, ZERO holdout, ZERO grader files (#4)
+            r_cmd = [
+                'docker', 'run', '--rm', '--network', 'none', 'pi-reins-runner:v3',
+                '/opt/reins-venv/bin/python3', '-c',
+                (
+                    'import json, pathlib, sys\n'
+                    'sys.path.insert(0, "/opt/reins/eval")\n'
+                    'import run, plan, workspace, telemetry, codex_adapter, external_trial, stateful_trial\n'
+                    'assert not pathlib.Path("/opt/reins/eval/swebench_contracts.py").exists()\n'
+                    'assert not pathlib.Path("/opt/reins/eval/external_grade.py").exists()\n'
+                    'HIDDEN = {"grade", "functional_grade", "constraint_grade", "reference_patch", "test_patch"}\n'
+                    'for p in pathlib.Path("/opt/reins/eval").glob("*.json"):\n'
+                    '    d = json.loads(p.read_text())\n'
+                    '    if isinstance(d, list):\n'
+                    '        for t in d:\n'
+                    '            assert t.get("split") != "holdout", f"holdout in {p}"\n'
+                    '            assert not (HIDDEN & set(t)), f"hidden keys in {p}"\n'
+                    'print("RUNNER_ISOLATION_OK")\n'
+                ),
+            ]
+            r_res = obs.run_local(r_cmd, timeout=30)
+            runner_image_ok = (r_res.returncode == 0 and 'RUNNER_ISOLATION_OK' in r_res.stdout)
+            if not runner_image_ok:
+                docker_errors.append(f'runner_image_check_failed: {(r_res.stderr or r_res.stdout).strip()[:200]}')
+
+            g_cmd = [
+                'docker', 'run', '--rm', '--network', 'none', 'pi-reins-grader:v3',
+                'python3', '-c',
+                'import sys; sys.path.insert(0, "/opt/reins/eval"); import external_grade, pytest_results, swebench_contracts; print("GRADER_OK")',
+            ]
+            g_res = obs.run_local(g_cmd, timeout=30)
+            grader_image_ok = (g_res.returncode == 0 and 'GRADER_OK' in g_res.stdout)
+            if not grader_image_ok:
+                docker_errors.append(f'grader_image_check_failed: {(g_res.stderr or g_res.stdout).strip()[:200]}')
+        elif require_docker:
+            docker_errors.append('pi-reins-runner:v3 or pi-reins-grader:v3 image not built locally')
+    elif require_docker:
+        docker_errors.append('docker CLI not available')
+
+    passed = static_ok and (not docker_errors) and (not require_docker or (runner_image_ok is True and grader_image_ok is True))
     return passed, {
         'copied_count': len(copied),
         'missing_from_dockerignore_or_disk': missing,
         'leaked_grader_files': leaked,
         'compose_ok': compose_ok,
+        'docker_checked': docker_checked,
+        'runner_image_ok': runner_image_ok,
+        'grader_image_ok': grader_image_ok,
+        'errors': docker_errors,
     }
 
 
-def _gate_dev_fixtures_schema() -> tuple[bool, dict[str, Any]]:
-    counts: dict[str, int] = {}
-    errors: list[str] = []
-
-    for suite_name, rel in (
-        ('medium-dev', 'eval/medium_dev.json'),
-        ('maintenance', 'eval/maintenance.json'),
-        ('resume-after-edit', 'eval/resume_after_edit.json'),
-    ):
-        raw = json.loads((ROOT / rel).read_text(encoding='utf-8'))
-        # Filter strictly to split == 'dev'; never inspect holdout rows!
-        dev_tasks = [t for t in raw if t.get('split') == 'dev']
-        counts[suite_name] = len(dev_tasks)
-        if not dev_tasks:
-            errors.append(f'{suite_name}: no dev tasks')
-        if suite_name == 'resume-after-edit':
-            try:
-                stateful_trial.validate_stateful_tasks(dev_tasks)
-            except ValueError as err:
-                errors.append(f'{suite_name}: {err}')
-        for t in dev_tasks:
-            if t.get('fixture_version') != 3:
-                errors.append(f'{suite_name}/{t.get("id")}: missing fixture_version=3')
-            try:
-                fixture_t = stateful_trial.task_fixture(t) if suite_name == 'resume-after-edit' else t
-                run_mod.fixture(fixture_t)
-            except ValueError as err:
-                errors.append(f'{suite_name}/{t.get("id")}: {err}')
-
-    for ext_suite, rel in (('swebench', 'eval/swebench_subset.json'), ('tbench', 'eval/tbench_subset.json')):
-        raw = json.loads((ROOT / rel).read_text(encoding='utf-8'))
-        dev_tasks = [t for t in raw if t.get('split') == 'dev']
-        counts[ext_suite] = len(dev_tasks)
-        try:
-            external_trial.validate_public(dev_tasks)
-        except ValueError as err:
-            errors.append(f'{ext_suite}: {err}')
-
-    return not errors, {'dev_task_counts': counts, 'errors': errors}
+def _gate_dev_fixtures_and_mutants(obs: _AuditObserver) -> tuple[bool, dict[str, Any]]:
+    proc = obs.run_local([sys.executable, '-B', '-m', 'unittest', 'tests.test_medium_dev', '-v'], timeout=60)
+    tail = (proc.stderr or proc.stdout).strip().splitlines()[-3:]
+    return proc.returncode == 0, {'returncode': proc.returncode, 'summary_tail': tail}
 
 
-def _gate_contracts_and_integrity() -> tuple[bool, dict[str, Any]]:
+def _gate_contracts_and_pytest_collection(obs: _AuditObserver) -> tuple[bool, dict[str, Any]]:
     errors: list[str] = []
     checked = []
     for task_id, (path, body) in swebench_contracts.PUBLIC_CONTRACTS.items():
@@ -111,119 +225,132 @@ def _gate_contracts_and_integrity() -> tuple[bool, dict[str, Any]]:
     for xid in ('pydata__xarray-6992', 'pydata__xarray-6938', 'pydata__xarray-7229'):
         if 'xarray/testing.py' not in swebench_contracts.integrity_paths_for(xid):
             errors.append(f'{xid}: missing xarray/testing.py integrity protection')
+    proc = obs.run_local([sys.executable, '-B', '-m', 'unittest', 'tests.test_swebench_contracts'], timeout=30)
+    if proc.returncode != 0:
+        errors.append('test_swebench_contracts failed')
     return not errors, {'checked_contracts': sorted(checked), 'errors': errors}
 
 
-def _gate_pricing_and_plan() -> tuple[bool, dict[str, Any]]:
+def _gate_fault_injection_and_plan(obs: _AuditObserver, *, plan_path: Path | None = None) -> tuple[bool, dict[str, Any]]:
     pricing_table = rep.load_pricing()
     rates = rep.lookup_model_pricing(pricing_table, 'openai-codex/gpt-6.2-sol')
     if rates is None:
         return False, {'error': 'missing pricing for openai-codex/gpt-6.2-sol'}
 
-    med_tasks = [
-        t for t in json.loads((ROOT / 'eval/medium_dev.json').read_text(encoding='utf-8'))
-        if t.get('split') == 'dev'
-    ]
-    p = plan_mod.build_plan(
-        pi_version=run_mod.VERSION,
-        codex_version='codex-cli 0.174.0',
-        model='openai-codex/gpt-6.2-sol',
-        thinking='medium',
-        suite='medium-dev',
-        split='dev',
-        repeats=2,
-        seconds_per_invocation=300,
-        trial_seconds=None,
-        retry_rate_limit=0,
-        rate_limit_wait=60,
-        arms=['stock', 'codex'],
-        force_compact=None,
-        tasks=med_tasks,
-        fixtures_sha256=plan_mod.sha256_file(ROOT / 'eval/medium_dev.json'),
-        template_sha256=plan_mod.sha256_file(ROOT / 'prompts/reins-verify.md'),
-        candidate_sha256=None,
-        scope_policy_sha256=ws.scope_policy_sha256(),
-        eval_dir=ROOT / 'eval',
-        stock_only=False,
-        candidate='codex',
-    )
-    plan_mod.validate_plan(p)
+    if plan_path is not None:
+        p = plan_mod.load_plan(plan_path)
+        plan_mod.verify_role_bundle(p, ROOT / 'eval', role='runner')
+        plan_mod.verify_role_bundle(p, ROOT / 'eval', role='grader')
+    else:
+        med_tasks = obs.read_json(ROOT / 'eval/medium_dev.json')
+        p = plan_mod.build_plan(
+            pi_version=run_mod.VERSION,
+            codex_version='codex-cli 0.174.0',
+            model='openai-codex/gpt-6.2-sol',
+            thinking='medium',
+            suite='medium-dev',
+            split='dev',
+            repeats=2,
+            seconds_per_invocation=300,
+            trial_seconds=None,
+            retry_rate_limit=0,
+            rate_limit_wait=60,
+            arms=['stock', 'codex'],
+            force_compact=None,
+            tasks=med_tasks,
+            fixtures_sha256=plan_mod.sha256_file(ROOT / 'eval/medium_dev.json'),
+            template_sha256=plan_mod.sha256_file(ROOT / 'prompts/reins-verify.md'),
+            candidate_sha256=None,
+            scope_policy_sha256=ws.scope_policy_sha256(),
+            eval_dir=ROOT / 'eval',
+            stock_only=False,
+            candidate='codex',
+        )
+        plan_mod.validate_plan(p)
+
     return True, {
         'model_priced': 'openai-codex/gpt-6.2-sol',
-        'sample_plan_hash': p['plan_hash'],
-        'sample_planned_runs': p['planned_runs'],
+        'plan_hash': p['plan_hash'],
+        'planned_runs': p['planned_runs'],
+        'pricing_sha256': pricing_table.get('pricing_sha256'),
     }
 
 
-def _gate_unit_tests(skip_unit_tests: bool = False) -> tuple[bool, dict[str, Any]]:
+def _gate_dev_unit_tests(obs: _AuditObserver, *, skip_unit_tests: bool = False) -> tuple[bool, dict[str, Any]]:
     if skip_unit_tests:
-        return True, {'skipped': True}
-    proc = subprocess.run(
-        [sys.executable, '-m', 'unittest', 'discover', '-s', str(ROOT / 'tests'), '-p', 'test_*.py'],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
-    )
+        # Skipping a mandatory gate MUST fail admission (#1)
+        return False, {'skipped': True}
+    proc = obs.run_local([sys.executable, '-B', '-m', 'unittest', *DEV_ONLY_TEST_MODULES], timeout=120)
     tail = (proc.stderr or proc.stdout).strip().splitlines()[-3:]
-    return proc.returncode == 0, {'returncode': proc.returncode, 'summary_tail': tail}
+    return proc.returncode == 0, {'returncode': proc.returncode, 'modules': len(DEV_ONLY_TEST_MODULES), 'summary_tail': tail}
 
 
-def _gate_git_diff_check() -> tuple[bool, dict[str, Any]]:
+def _gate_git_diff_check(obs: _AuditObserver) -> tuple[bool, dict[str, Any]]:
     if not (ROOT / '.git').exists():
-        return True, {'skipped': True}
-    proc = subprocess.run(
-        ['git', 'diff', '--check'],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=15,
-    )
+        return True, {'skipped': False, 'git_repo': False}
+    proc = obs.run_local(['git', 'diff', '--check'], timeout=15)
     return proc.returncode == 0, {
         'returncode': proc.returncode,
         'issues': proc.stdout.strip().splitlines()[:10],
     }
 
 
-def run_admission(*, skip_unit_tests: bool = False) -> dict[str, Any]:
-    """Run all offline Dev-only admission gates and return the structured receipt."""
+def run_admission(
+    *,
+    plan_path: Path | None = None,
+    require_docker: bool = False,
+    skip_unit_tests: bool = False,
+) -> dict[str, Any]:
+    """Run all 7 offline Dev-only admission gates and return an auditable receipt."""
+    obs = _AuditObserver()
     gate_fns = [
-        ('docker_hygiene', _gate_docker_hygiene),
-        ('dev_fixtures_schema', _gate_dev_fixtures_schema),
-        ('contracts_and_integrity', _gate_contracts_and_integrity),
-        ('pricing_and_plan', _gate_pricing_and_plan),
-        ('unit_tests', lambda: _gate_unit_tests(skip_unit_tests=skip_unit_tests)),
-        ('git_diff_check', _gate_git_diff_check),
+        ('dev_isolation', lambda: _gate_dev_isolation(obs)),
+        ('docker_image_isolation', lambda: _gate_docker_image_isolation(obs, require_docker=require_docker)),
+        ('dev_fixtures_and_mutants', lambda: _gate_dev_fixtures_and_mutants(obs)),
+        ('contracts_and_pytest_collection', lambda: _gate_contracts_and_pytest_collection(obs)),
+        ('fault_injection_and_plan', lambda: _gate_fault_injection_and_plan(obs, plan_path=plan_path)),
+        ('dev_unit_tests', lambda: _gate_dev_unit_tests(obs, skip_unit_tests=skip_unit_tests)),
+        ('git_diff_check', lambda: _gate_git_diff_check(obs)),
     ]
     gates: dict[str, dict[str, Any]] = {}
     all_passed = True
     for name, fn in gate_fns:
         passed, details = fn()
         gates[name] = {'passed': passed, 'details': details}
-        if not passed:
+        if not passed or details.get('skipped') is True:
             all_passed = False
 
+    if obs.holdout_touched or obs.provider_calls > 0:
+        all_passed = False
+
+    bound_plan_hash = gates['fault_injection_and_plan']['details'].get('plan_hash') if plan_path is not None else None
     return {
         'type': 'admission_receipt',
         'admission_schema': ADMISSION_SCHEMA,
         'admitted': all_passed,
+        'plan_hash': bound_plan_hash,
         'generated_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        'holdout_touched': False,
-        'live_model_calls': 0,
-        'runner_bundle_sha256': plan_mod.compute_runner_bundle_sha256(ROOT / 'eval'),
-        'grader_bundle_sha256': plan_mod.compute_grader_bundle_sha256(ROOT / 'eval'),
+        'holdout_touched': obs.holdout_touched,
+        'observed_files_count': len(obs.files_read),
+        'live_model_calls': obs.provider_calls,
+        'runner_bundle_sha256': plan_mod.compute_runner_bundle_sha256(ROOT / 'eval', strict=True),
+        'grader_bundle_sha256': plan_mod.compute_grader_bundle_sha256(ROOT / 'eval', strict=True),
         'gates': gates,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Run Dev-only offline v3 benchmark admission gates.')
+    parser.add_argument('--plan', type=Path, default=None, help='Optional canonical plan.json to bind into receipt')
     parser.add_argument('--output', type=Path, default=None, help='Write admission.json receipt to this path')
-    parser.add_argument('--skip-unit-tests', action='store_true', help='Skip unittest discovery (for nested test calls)')
+    parser.add_argument('--require-docker', action='store_true', help='Require local pi-reins-runner:v3 and pi-reins-grader:v3 image checks')
+    parser.add_argument('--skip-unit-tests', action='store_true', help='Skip unit test gate (marks admitted=false)')
     args = parser.parse_args(argv)
-    receipt = run_admission(skip_unit_tests=args.skip_unit_tests)
+    receipt = run_admission(
+        plan_path=args.plan,
+        require_docker=args.require_docker,
+        skip_unit_tests=args.skip_unit_tests,
+    )
     rendered = json.dumps(receipt, indent=2, sort_keys=True) + '\n'
     if args.output is not None:
         args.output.parent.mkdir(parents=True, exist_ok=True)

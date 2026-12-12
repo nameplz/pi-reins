@@ -29,23 +29,31 @@ def merge_runs(
 
     rows_by_slot: dict[int, dict[str, Any]] = {}
     for path in input_paths:
-        raw_text = Path(path).read_text(encoding='utf-8')
-        if raw_text and not raw_text.endswith('\n'):
+        raw_bytes = Path(path).read_bytes()
+        if raw_bytes and not raw_bytes.endswith(b'\n'):
             raise ValueError(f'truncated final line (missing trailing LF) in {path}')
+        raw_text = raw_bytes.decode('utf-8')
         lines = [line for line in raw_text.splitlines() if line.strip()]
         if not lines:
             raise ValueError(f'empty input JSONL: {path}')
         header = json.loads(lines[0])
         plan_mod.validate_header(header, plan_obj)
+        shard_slots = set(header['executed_slots']) if header.get('executed_slots') is not None else None
         for line_no, line in enumerate(lines[1:], start=2):
             try:
                 row = json.loads(line)
             except json.JSONDecodeError as err:
                 raise ValueError(f'malformed JSON in {path}:{line_no}: {err}') from err
-            slot_index, key = plan_mod.validate_slot(row, plan_obj)
+            slot_index, key = plan_mod.validate_slot(
+                row, plan_obj, executed_slots=shard_slots, require_slot_index=True,
+            )
             if slot_index in rows_by_slot:
                 raise ValueError(f'duplicate slot {slot_index} {key!r} encountered in {path}')
-            if submission_dir is not None and row.get('status') == 'submitted':
+            if row.get('status') == 'submitted':
+                if submission_dir is None:
+                    raise ValueError(
+                        f'submission_dir is required when merging submitted row at slot {slot_index} ({key!r})'
+                    )
                 plan_mod.validate_submission_file(row, submission_dir)
             row_copy = dict(row)
             row_copy['slot_index'] = slot_index
@@ -70,27 +78,50 @@ def merge_runs(
                 out.write(json.dumps(rows_by_slot[idx], allow_nan=False) + '\n')
 
     merged_attempts = 0
-    if attempts_paths and attempts_output is not None:
+    if attempts_paths:
         all_attempts: list[dict[str, Any]] = []
+        seen_attempt_keys: set[tuple[int, int]] = set()
+        attempts_by_slot: dict[int, list[int]] = {}
         for ap in attempts_paths:
-            if not Path(ap).exists():
-                continue
-            for line in Path(ap).read_text(encoding='utf-8').splitlines():
+            ap_path = Path(ap)
+            if not ap_path.is_file() or ap_path.is_symlink():
+                raise ValueError(f'attempt ledger file missing or invalid: {ap_path}')
+            raw_a = ap_path.read_bytes()
+            if raw_a and not raw_a.endswith(b'\n'):
+                raise ValueError(f'truncated attempt ledger (missing trailing LF): {ap_path}')
+            for line_no, line in enumerate(raw_a.decode('utf-8').splitlines(), start=1):
                 if not line.strip():
                     continue
                 rec = json.loads(line)
+                if rec.get('type') != 'attempt':
+                    raise ValueError(f'invalid attempt record type in {ap_path}:{line_no}')
                 if rec.get('plan_hash') != plan_obj['plan_hash']:
-                    raise ValueError(f'attempt ledger plan_hash mismatch in {ap}')
+                    raise ValueError(f'attempt ledger plan_hash mismatch in {ap_path}:{line_no}')
+                s_idx, _ = plan_mod.validate_slot(rec, plan_obj, require_slot_index=True)
+                att_num = rec.get('attempt')
+                if type(att_num) is not int or att_num < 1:
+                    raise ValueError(f'invalid attempt number {att_num!r} in {ap_path}:{line_no}')
+                if (s_idx, att_num) in seen_attempt_keys:
+                    raise ValueError(f'duplicate attempt ({s_idx}, {att_num}) in {ap_path}:{line_no}')
+                seen_attempt_keys.add((s_idx, att_num))
+                attempts_by_slot.setdefault(s_idx, []).append(att_num)
                 all_attempts.append(rec)
-        all_attempts.sort(key=lambda r: (r.get('slot_index', -1), r.get('attempt', 0)))
-        attempts_output.parent.mkdir(parents=True, exist_ok=True)
-        with attempts_output.open('w', encoding='utf-8') as aout:
-            for rec in all_attempts:
-                aout.write(json.dumps(rec, allow_nan=False) + '\n')
+        # Validate contiguous 1..K attempt numbering per slot
+        for s_idx, nums in attempts_by_slot.items():
+            ordered = sorted(nums)
+            if ordered != list(range(1, len(ordered) + 1)):
+                raise ValueError(f'non-contiguous attempt numbers for slot {s_idx}: {ordered!r}')
+        all_attempts.sort(key=lambda r: (r['slot_index'], r['attempt']))
+        if attempts_output is not None:
+            attempts_output.parent.mkdir(parents=True, exist_ok=True)
+            with attempts_output.open('w', encoding='utf-8') as aout:
+                for rec in all_attempts:
+                    aout.write(json.dumps(rec, allow_nan=False) + '\n')
         merged_attempts = len(all_attempts)
 
     return {
         'plan_hash': plan_obj['plan_hash'],
+        'grade_mode': plan_obj['grade_mode'],
         'planned_slots': expected_total,
         'merged_slots': len(rows_by_slot),
         'missing_slots': missing_slots,
@@ -102,9 +133,11 @@ def merge_runs(
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Merge sharded v3 experiment JSONL runs against a canonical plan.')
     parser.add_argument('--plan', type=Path, required=True, help='Canonical plan.json generated by eval/run.py --plan-only')
-    parser.add_argument('--inputs', type=Path, nargs='+', required=True, help='Input JSONL shard files')
+    parser.add_argument('--inputs', '--parts', dest='inputs', type=Path, nargs='+', required=True,
+                        help='Input JSONL shard files')
     parser.add_argument('--output', type=Path, required=True, help='Merged output JSONL file')
-    parser.add_argument('--submission-dir', type=Path, default=None, help='Verify submitted tar SHA-256s in this directory')
+    parser.add_argument('--submission-dir', '--submissions', dest='submission_dir', type=Path, default=None,
+                        help='Verify submitted tar SHA-256s in this directory (required when merging submitted rows)')
     parser.add_argument('--allow-incomplete', action='store_true', help='Allow missing slots in merged output')
     parser.add_argument('--attempts-inputs', type=Path, nargs='*', default=None, help='Optional attempt ledger JSONL files to merge')
     parser.add_argument('--attempts-output', type=Path, default=None, help='Merged attempt ledger output path')

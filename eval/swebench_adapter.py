@@ -125,7 +125,7 @@ def grade_swebench(work, task, env, runtime, *, test_timeout=60):
             cwd=work, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30,
         )
         if apply_proc.returncode != 0:
-            return 'grade_failed', 'patch_apply_failed', touched
+            return 'grader_invalid', 'patch_apply_failed', touched
     test_cmd = task.get('test_cmd') or [sys.executable, '-m', 'pytest', '-q']
     grade_env = {**env, 'PYTHONPATH': str(work) + (os.pathsep + str(work / 'src') if (work / 'src').is_dir() else '')}
     p2p_outcome, p2p_code = _run_pytest_targets(work, task['pass_to_pass'], test_cmd, grade_env, runtime, test_timeout)

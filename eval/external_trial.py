@@ -94,6 +94,9 @@ def merge_review_usage(metrics, raw, token_fields):
         for key in token_fields
     }
     metrics['assistant_reported_tokens'] = merged
+    metrics['observed_tokens'] = telemetry.merge_observed_lower_bound([metrics.get('observed_tokens'), component])
+    if any(v is None for v in (merged.get('input'), merged.get('output'), merged.get('totalTokens'))):
+        metrics['usage_status'] = 'partial'
     metrics['cache_hit_ratio'] = telemetry.compute_cache_hit_ratio(merged)
 
 
@@ -181,7 +184,7 @@ def unpack(archive, work, *, allow_git=False):
 
 
 def pack(work, archive, *, allow_git=False):
-    """Pack workspace into tar via .part temp file, verify size & SHA-256, and atomically publish without clobber."""
+    """Pack workspace into tar via exclusive .part temp file, verify size & SHA-256, and non-clobber publish."""
     work = Path(work)
     archive = Path(archive)
     stage = 'scan'
@@ -190,31 +193,50 @@ def pack(work, archive, *, allow_git=False):
     dir_count = 0
     archive_bytes_written = 0
     free_before, total_bytes = _disk_counters(archive.parent)
-    part_path = archive.parent / f'.{archive.name}.{os.getpid()}.part'
+    part_path = None
     try:
+        wst = os.lstat(work)
+        if not stat.S_ISDIR(wst.st_mode) or stat.S_ISLNK(wst.st_mode):
+            raise ValueError('workspace root is not a real directory')
         if archive.exists() or archive.is_symlink():
             stage = 'check_exists'
             raise FileExistsError(errno.EEXIST, 'submission archive already exists', str(archive))
 
         included = []
-        for path in sorted(work.rglob('*')):
-            rel = path.relative_to(work)
-            if not allow_git and '.git' in rel.parts:
-                continue
-            info = path.lstat()
-            if stat.S_ISDIR(info.st_mode):
+        for dirpath, dirnames, filenames in os.walk(work, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            if not allow_git and '.git' in dirnames:
+                dirnames.remove('.git')
+            base = Path(dirpath)
+            for dname in dirnames:
+                full = base / dname
+                rel = full.relative_to(work)
+                info = full.lstat()
+                if not stat.S_ISDIR(info.st_mode):
+                    raise ValueError('invalid submission entry')
                 dir_count += 1
-            elif stat.S_ISREG(info.st_mode):
+                if (file_count + dir_count) > MAX_MEMBERS:
+                    raise ValueError('too many submission files')
+                included.append((full, rel, info))
+            for fname in filenames:
+                full = base / fname
+                rel = full.relative_to(work)
+                info = full.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError('invalid submission entry')
                 file_count += 1
-            else:
-                raise ValueError('invalid submission entry')
-            included.append((path, rel, info))
-
-        if (file_count + dir_count) > MAX_MEMBERS:
-            raise ValueError('too many submission files')
+                size += info.st_size
+                if (file_count + dir_count) > MAX_MEMBERS:
+                    raise ValueError('too many submission files')
+                if size > MAX_BYTES:
+                    raise ValueError('submission exceeds size limit')
+                included.append((full, rel, info))
 
         stage = 'open'
-        destination = part_path.open('xb')
+        fd, tmp_name = tempfile.mkstemp(prefix=f'.{archive.name}.', suffix='.part', dir=archive.parent)
+        part_path = Path(tmp_name)
+        destination = os.fdopen(fd, 'wb')
         try:
             stage = 'write'
             with destination, tarfile.open(fileobj=destination, mode='w:') as bundle:
@@ -225,9 +247,6 @@ def pack(work, archive, *, allow_git=False):
                         item.mode = 0o755
                         bundle.addfile(item)
                     else:
-                        size += info.st_size
-                        if size > MAX_BYTES:
-                            raise ValueError('submission exceeds size limit')
                         item = tarfile.TarInfo(rel.as_posix())
                         item.size = info.st_size
                         item.mode = 0o755 if info.st_mode & 0o111 else 0o644
@@ -244,7 +263,14 @@ def pack(work, archive, *, allow_git=False):
             part_path.unlink(missing_ok=True)
             return digest
         except BaseException:
-            part_path.unlink(missing_ok=True)
+            # Record partial bytes written BEFORE unlinking on ENOSPC/write failure (#30)
+            try:
+                if part_path is not None and part_path.exists():
+                    archive_bytes_written = part_path.stat().st_size
+            except OSError:
+                pass
+            if part_path is not None:
+                part_path.unlink(missing_ok=True)
             raise
     except (OSError, ValueError, tarfile.TarError) as exc:
         free_after, _ = _disk_counters(archive.parent)
@@ -334,6 +360,9 @@ def run_submission(pi, agent, model, thinking, seconds, task, arm, repetition, s
             # Parse partial or complete telemetry even on timeout/output_limit (P0-3)
             stream = capture.raw_bytes
             timestamps = capture.line_timestamps
+            if capture.outcome == 'exited' and capture.has_truncated_tail:
+                row['status'] = row['execution_status'] = row['failure_category'] = 'invalid_jsonl'
+                return row
             if stream:
                 try:
                     row['metrics'] = (
@@ -341,6 +370,8 @@ def run_submission(pi, agent, model, thinking, seconds, task, arm, repetition, s
                         if arm == 'codex'
                         else runtime.summarize(stream, line_timestamps=timestamps, allow_partial=(capture.outcome != 'exited'))
                     )
+                    if isinstance(row['metrics'], dict):
+                        row['metrics'].pop('thread_id', None)
                 except (ValueError, AttributeError, TypeError):
                     if capture.outcome == 'exited':
                         row['status'] = row['execution_status'] = row['failure_category'] = 'invalid_jsonl'

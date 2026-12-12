@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for hardened --resume validation and --recover-truncated-tail (P2-2)."""
+"""Unit and Astra counterexample tests for hardened --resume validation, LF bytes, and quarantine (#6, #13)."""
 from __future__ import annotations
 
 import copy
@@ -28,8 +28,8 @@ def _make_header_and_schedule():
         seconds_per_invocation=120, trial_seconds=None,
         retry_rate_limit=0, rate_limit_wait=60,
         arms=['stock', 'codex'], force_compact=None,
-        tasks=tasks, fixtures_sha256='f' * 64, template_sha256='t' * 64,
-        candidate_sha256=None, scope_policy_sha256='s' * 64,
+        tasks=tasks, fixtures_sha256='f' * 64, template_sha256='a' * 64,
+        candidate_sha256=None, scope_policy_sha256='b' * 64,
         eval_dir=ROOT / 'eval', stock_only=False, candidate='codex',
     )
     tasks_by_id = {t['id']: t for t in tasks}
@@ -38,13 +38,36 @@ def _make_header_and_schedule():
 
 
 class ResumeHardeningTests(unittest.TestCase):
-    def test_recalculates_plan_hash_and_rejects_tampered_header(self):
+    def test_recalculates_plan_hash_and_rejects_tampered_or_missing_hash(self):
         header, scheduled = _make_header_and_schedule()
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / 'run.jsonl'
             tampered = copy.deepcopy(header)
-            tampered['thinking'] = 'high'  # kept old stored plan_hash!
+            tampered['thinking'] = 'high'
             p.write_text(json.dumps(tampered) + '\n', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                run.load_resumable_state(p, header, scheduled)
+
+            no_hash = copy.deepcopy(header)
+            no_hash.pop('plan_hash')
+            p.write_text(json.dumps(no_hash) + '\n', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                run.load_resumable_state(p, header, scheduled)
+
+    def test_counterexample_6_and_13_rejects_bad_slot_index_and_unknown_status(self):
+        header, scheduled = _make_header_and_schedule()
+        t0, arm0, rep0 = scheduled[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / 'run.jsonl'
+            # Wrong slot_index=99 must be rejected!
+            rows = [header, {'slot_index': 99, 'task': t0['id'], 'arm': arm0, 'repetition': rep0, 'status': 'pass'}]
+            p.write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                run.load_resumable_state(p, header, scheduled)
+
+            # Unknown status must be rejected!
+            rows2 = [header, {'slot_index': 0, 'task': t0['id'], 'arm': arm0, 'repetition': rep0, 'status': 'mystery_status'}]
+            p.write_text('\n'.join(json.dumps(r) for r in rows2) + '\n', encoding='utf-8')
             with self.assertRaises(ValueError):
                 run.load_resumable_state(p, header, scheduled)
 
@@ -56,8 +79,8 @@ class ResumeHardeningTests(unittest.TestCase):
             p = Path(tmp) / 'run.jsonl'
             rows = [
                 header,
-                {'task': t0['id'], 'arm': arm0, 'repetition': rep0, 'status': 'timeout'},
-                {'task': t1['id'], 'arm': arm1, 'repetition': rep1, 'status': 'rate_limited'},
+                {'slot_index': 0, 'task': t0['id'], 'arm': arm0, 'repetition': rep0, 'status': 'timeout'},
+                {'slot_index': 1, 'task': t1['id'], 'arm': arm1, 'repetition': rep1, 'status': 'rate_limited'},
             ]
             p.write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
             preserved, remaining = run.load_resumable_state(p, header, scheduled)
@@ -65,36 +88,34 @@ class ResumeHardeningTests(unittest.TestCase):
             self.assertEqual(preserved[0]['status'], 'timeout')
             self.assertEqual(len(remaining), 3)
 
-            # Duplicate slot rejected
-            dup_rows = rows + [{'task': t0['id'], 'arm': arm0, 'repetition': rep0, 'status': 'pass'}]
+            dup_rows = rows + [{'slot_index': 0, 'task': t0['id'], 'arm': arm0, 'repetition': rep0, 'status': 'pass'}]
             p.write_text('\n'.join(json.dumps(r) for r in dup_rows) + '\n', encoding='utf-8')
             with self.assertRaises(ValueError):
                 run.load_resumable_state(p, header, scheduled)
 
-            # Out-of-plan slot rejected
-            oop_rows = [header, {'task': 'ghost', 'arm': 'stock', 'repetition': 1, 'status': 'pass'}]
+            oop_rows = [header, {'slot_index': 0, 'task': 'ghost', 'arm': 'stock', 'repetition': 1, 'status': 'pass'}]
             p.write_text('\n'.join(json.dumps(r) for r in oop_rows) + '\n', encoding='utf-8')
             with self.assertRaises(ValueError):
                 run.load_resumable_state(p, header, scheduled)
 
-    def test_truncated_tail_requires_explicit_recovery_flag(self):
+    def test_truncated_utf8_tail_recovers_on_raw_bytes_without_dropping_valid_line(self):
         header, scheduled = _make_header_and_schedule()
         t0, arm0, rep0 = scheduled[0]
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / 'trunc.jsonl'
-            text = (
-                json.dumps(header) + '\n'
-                + json.dumps({'task': t0['id'], 'arm': arm0, 'repetition': rep0, 'status': 'pass'}) + '\n'
-                + '{"task":"t1","arm":"codex'  # truncated non-LF tail
+            valid_prefix = (
+                json.dumps(header).encode('utf-8') + b'\n'
+                + json.dumps({'slot_index': 0, 'task': t0['id'], 'arm': arm0, 'repetition': rep0, 'status': 'pass'}).encode('utf-8') + b'\n'
             )
-            p.write_text(text, encoding='utf-8')
+            # Trailing invalid partial UTF-8 sequence without LF
+            p.write_bytes(valid_prefix + b'{"task":"\xe2\x82')
             with self.assertRaises(ValueError):
                 run.load_resumable_state(p, header, scheduled, recover_truncated_tail=False)
             preserved, remaining = run.load_resumable_state(p, header, scheduled, recover_truncated_tail=True)
             self.assertEqual(len(preserved), 1)
             self.assertEqual(len(remaining), 3)
 
-    def test_corrupt_submission_tar_is_not_auto_deleted_during_resume(self):
+    def test_corrupt_tar_preserved_by_default_and_quarantined_when_requested(self):
         header, scheduled = _make_header_and_schedule()
         t0, arm0, rep0 = scheduled[0]
         with tempfile.TemporaryDirectory() as tmp:
@@ -106,18 +127,24 @@ class ResumeHardeningTests(unittest.TestCase):
             rows = [
                 header,
                 {
-                    'task': t0['id'], 'arm': arm0, 'repetition': rep0,
-                    'status': 'submitted',
-                    'submission': corrupt.name,
-                    'submission_sha256': 'a' * 64,
+                    'slot_index': 0, 'task': t0['id'], 'arm': arm0, 'repetition': rep0,
+                    'status': 'submitted', 'submission': corrupt.name, 'submission_sha256': 'a' * 64,
                 },
             ]
             p.write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
+            # Default: not deleted
             preserved, remaining = run.load_resumable_state(p, header, scheduled, submission_dir=subs)
             self.assertEqual(len(preserved), 0)
             self.assertEqual(len(remaining), 4)
-            # Corrupt tar MUST NOT be deleted during validation
             self.assertTrue(corrupt.exists())
+
+            # With quarantine_corrupt=True: moved to .quarantine/ so pack() can recreate cleanly
+            preserved2, remaining2 = run.load_resumable_state(
+                p, header, scheduled, submission_dir=subs, quarantine_corrupt=True,
+            )
+            self.assertEqual(len(preserved2), 0)
+            self.assertFalse(corrupt.exists())
+            self.assertEqual(len(list((subs / '.quarantine').glob('*.corrupt.*'))), 1)
 
 
 if __name__ == '__main__':

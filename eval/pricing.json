@@ -1,5 +1,8 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
+  "version": "2026.12.1",
+  "updated_at": "2026-12-12",
+  "source_url": "https://openai.com/api/pricing/",
   "currency": "USD",
   "unit": "per_1m_tokens",
   "models": {

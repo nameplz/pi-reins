@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Unit tests for eval/admission.py and run.py --admission pre-OAuth gate (P2-5)."""
+"""Unit and Astra counterexample tests for eval/admission.py and run.py --admission gate (#1, #2, #3)."""
 from __future__ import annotations
 
 import json
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -13,48 +14,77 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'eval'))
 
 import admission
+import run
+
+
+def _make_counting_stub(path: Path, counter_file: Path) -> Path:
+    path.write_text(
+        f'#!{sys.executable}\n'
+        f'import pathlib\n'
+        f'p = pathlib.Path({str(counter_file)!r})\n'
+        f'p.write_text(str(int(p.read_text()) + 1 if p.exists() else 1))\n',
+        encoding='utf-8',
+    )
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    return path
 
 
 class AdmissionGateTests(unittest.TestCase):
-    def test_offline_admission_gates_pass_without_holdout_or_live_calls(self):
+    def test_counterexample_1_skipped_gate_cannot_be_admitted(self):
         receipt = admission.run_admission(skip_unit_tests=True)
-        self.assertTrue(receipt['admitted'], json.dumps(receipt, indent=2))
+        self.assertFalse(receipt['admitted'])
         self.assertFalse(receipt['holdout_touched'])
         self.assertEqual(receipt['live_model_calls'], 0)
-        for gate_name in ('docker_hygiene', 'dev_fixtures_schema', 'contracts_and_integrity', 'pricing_and_plan'):
-            self.assertTrue(receipt['gates'][gate_name]['passed'], f'gate {gate_name} failed')
+        self.assertTrue(receipt['gates']['dev_unit_tests']['details']['skipped'])
+        # All non-skipped gates still pass cleanly on Dev-only inputs
+        for g in ('dev_isolation', 'docker_image_isolation', 'dev_fixtures_and_mutants',
+                  'contracts_and_pytest_collection', 'fault_injection_and_plan'):
+            self.assertTrue(receipt['gates'][g]['passed'], f'gate {g} failed: {receipt["gates"][g]}')
 
-    def test_run_py_rejects_unadmitted_or_stale_receipt_before_oauth(self):
+    def test_counterexample_1_and_3_live_run_blocks_missing_or_fake_admission_with_zero_provider_calls(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            bad_receipt = root / 'bad_admission.json'
-            bad_receipt.write_text(json.dumps({'admitted': False}), encoding='utf-8')
-            proc = subprocess.run([
-                sys.executable, str(ROOT / 'eval/run.py'),
-                '--model', 'openai-codex/gpt-6.2-sol',
-                '--thinking', 'medium',
-                '--suite', 'smoke',
-                '--plan-only',
-                '--plan-out', str(root / 'plan.json'),
-                '--admission', str(bad_receipt),
-            ], capture_output=True, text=True, check=False)
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertIn('invalid --admission receipt', proc.stderr)
+            agent_dir = root / 'agent'
+            agent_dir.mkdir()
+            (agent_dir / 'auth.json').write_text('{"oauth": true}\n', encoding='utf-8')
+            counter = root / 'calls.txt'
+            fake_pi = _make_counting_stub(root / 'fake-pi', counter)
 
-            # Valid receipt passes pre-check cleanly in --plan-only mode
-            good_receipt = root / 'good_admission.json'
-            receipt = admission.run_admission(skip_unit_tests=True)
-            good_receipt.write_text(json.dumps(receipt), encoding='utf-8')
-            proc2 = subprocess.run([
+            base_cmd = [
                 sys.executable, str(ROOT / 'eval/run.py'),
+                '--pi', str(fake_pi),
+                '--agent-dir', str(agent_dir),
                 '--model', 'openai-codex/gpt-6.2-sol',
                 '--thinking', 'medium',
                 '--suite', 'smoke',
-                '--plan-only',
-                '--plan-out', str(root / 'plan.json'),
-                '--admission', str(good_receipt),
-            ], capture_output=True, text=True, check=False)
-            self.assertEqual(proc2.returncode, 0, proc2.stderr)
+                '--stock-only',
+                '--repeats', '1',
+                '--seconds', '30',
+                '--output', str(root / 'out1.jsonl'),
+                '--confirm-isolated-and-authorized',
+            ]
+
+            # 1. Omitting --admission MUST fail with 0 provider calls
+            p1 = subprocess.run(base_cmd, capture_output=True, text=True, check=False)
+            self.assertNotEqual(p1.returncode, 0)
+            self.assertIn('--admission', p1.stderr)
+            self.assertFalse(counter.exists())
+
+            # 2. Stub {"admitted": true} MUST fail with 0 provider calls!
+            stub_receipt = root / 'stub.json'
+            stub_receipt.write_text(json.dumps({'admitted': True}), encoding='utf-8')
+            p2 = subprocess.run([*base_cmd, '--admission', str(stub_receipt)], capture_output=True, text=True, check=False)
+            self.assertNotEqual(p2.returncode, 0)
+            self.assertIn('invalid --admission receipt', p2.stderr)
+            self.assertFalse(counter.exists())
+
+            # 3. Receipt with skipped gate MUST fail with 0 provider calls!
+            skipped_receipt = root / 'skipped.json'
+            skipped_receipt.write_text(json.dumps(admission.run_admission(skip_unit_tests=True)), encoding='utf-8')
+            p3 = subprocess.run([*base_cmd, '--admission', str(skipped_receipt)], capture_output=True, text=True, check=False)
+            self.assertNotEqual(p3.returncode, 0)
+            self.assertIn('invalid --admission receipt', p3.stderr)
+            self.assertFalse(counter.exists())
 
 
 if __name__ == '__main__':
