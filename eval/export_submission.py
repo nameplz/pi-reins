@@ -93,6 +93,15 @@ def export_local_submission(
     dest_dir.mkdir(parents=True, exist_ok=True)
     final_path = dest_dir / expected_name
 
+    # Reject receipt_path colliding with either src_tar or final_path (#14)
+    if receipt_path is not None:
+        rp = Path(receipt_path)
+        rp_res = rp.resolve()
+        if (rp_res == src_tar.resolve() or rp_res == final_path.resolve()
+                or (rp.exists() and src_tar.exists() and os.path.samefile(rp, src_tar))
+                or (rp.exists() and final_path.exists() and os.path.samefile(rp, final_path))):
+            raise ValueError('receipt_path must be distinct from src_tar and destination tar')
+
     # Idempotent retry if final_path already published with exact same SHA-256 (#14)
     if final_path.exists() or final_path.is_symlink():
         if final_path.is_symlink() or not final_path.is_file() or plan_mod.sha256_file(final_path) != expected_sha256:
@@ -138,13 +147,18 @@ def export_local_submission(
         _write_receipt_fsync(receipt_path, receipt)
 
     if remove_source:
-        if plan_mod.sha256_file(final_path) != expected_sha256:
-            raise RuntimeError('post-publish SHA-256 verification failed; aborting source cleanup')
-        if plan_mod.sha256_file(src_tar) != expected_sha256:
-            raise RuntimeError('source submission changed before cleanup; aborting unlink')
-        src_tar.unlink()
-        _fsync_dir(src_tar.parent)
-        receipt['source_cleaned'] = True
+        same_file = (
+            src_tar.resolve() == final_path.resolve()
+            or (src_tar.exists() and final_path.exists() and os.path.samefile(src_tar, final_path))
+        )
+        if not same_file:
+            if plan_mod.sha256_file(final_path) != expected_sha256:
+                raise RuntimeError('post-publish SHA-256 verification failed; aborting source cleanup')
+            if plan_mod.sha256_file(src_tar) != expected_sha256:
+                raise RuntimeError('source submission changed before cleanup; aborting unlink')
+            src_tar.unlink()
+            _fsync_dir(src_tar.parent)
+            receipt['source_cleaned'] = True
 
     return receipt
 

@@ -59,12 +59,14 @@ class PlanAndMergeTests(unittest.TestCase):
         self.assertEqual(p1['plan_hash'], p2['plan_hash'])
         self.assertEqual(p1['plan_schema'], 1)
         self.assertEqual(p1['metrics_schema'], 3)
-        self.assertEqual(p1['grade_mode'], 'inline')
+        self.assertEqual(p1['grade_mode'], 'external_local')
         self.assertEqual(len(p1['schedule']), 8)
 
         self.assertNotEqual(p1['plan_hash'], _sample_plan(thinking='high')['plan_hash'])
         self.assertNotEqual(p1['plan_hash'], _sample_plan(retry_rate_limit=1)['plan_hash'])
+        self.assertNotEqual(p1['plan_hash'], _sample_plan(grade_mode='inline')['plan_hash'])
         self.assertNotEqual(p1['plan_hash'], _sample_plan(grade_mode='separate')['plan_hash'])
+        self.assertNotEqual(p1['plan_hash'], _sample_plan(private_manifest_sha256='e' * 64)['plan_hash'])
         reordered = list(reversed(_sample_tasks()))
         self.assertNotEqual(p1['plan_hash'], _sample_plan(tasks=reordered)['plan_hash'])
 

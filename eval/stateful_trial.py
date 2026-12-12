@@ -184,7 +184,7 @@ def _turn_allowed_changes(task, idx, total_turns, cumulative_editable):
 
 def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetition, scratch, env, runtime, *,
                        track='stateful', force_compact=True, codex_bin=None, codex_env=None,
-                       slot_index=None, trial_seconds=None):
+                       slot_index=None, trial_seconds=None, submission_dir=None):
     import codex_adapter
     start = time.monotonic()
     setup_seconds = None
@@ -500,6 +500,41 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
             if row.get('metrics') is not None and phase_one_turn is not None:
                 row['metrics']['phase_one_changed'] = phase_one_changed
                 row['metrics']['phase_one_passed'] = phase_one_passed
+            if phase_status:
+                row['phase_status'] = phase_status
+
+            if submission_dir is not None:
+                import external_trial
+                name = f"{task['id']}-{repetition}-{arm}.tar"
+                target = Path(submission_dir) / name
+                try:
+                    sub_sha = external_trial.pack(work, target)
+                except external_trial.PackError as err:
+                    row['execution_status'] = 'completed'
+                    row['status'] = 'submission_invalid'
+                    row['failure_category'] = 'submission_invalid'
+                    row['pack_diagnostics'] = err.diagnostics
+                    return row
+                row['execution_status'] = 'completed'
+                row['status'] = 'submitted'
+                row['functional_status'] = 'not_run'
+                row['scope_status'] = 'unknown'
+                row['constraint_status'] = 'not_run'
+                row['strict_status'] = 'ungradable'
+                row['failure_category'] = None
+                row['submission'] = name
+                row['submission_sha256'] = sub_sha
+                row['submission_bytes'] = target.stat().st_size
+                return row
+
+            if not task.get('functional_grade') or not task.get('constraint_grade'):
+                row['execution_status'] = 'completed'
+                row['status'] = 'grader_invalid'
+                row['functional_status'] = 'grader_error'
+                row['constraint_status'] = 'grader_error'
+                row['strict_status'] = 'ungradable'
+                row['failure_category'] = 'grader_invalid'
+                return row
 
             t_grade0 = time.monotonic()
             grade_res = grade_stateful_v3(work, task, snapshot, initial_snap, env, runtime)
@@ -514,8 +549,6 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
             row['failure_category'] = grade_res['failure_category']
             row['checks'] = grade_res['checks']
             row['workspace'] = grade_res['workspace']
-            if phase_status:
-                row['phase_status'] = phase_status
             if phase_status.get('final_turn_scope_violation') and row['scope_status'] == 'pass':
                 row['scope_status'] = 'violation'
                 row['strict_status'] = 'fail'

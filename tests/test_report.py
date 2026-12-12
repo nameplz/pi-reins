@@ -4,7 +4,13 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'eval'))
-from report import report
+from report import report as _report
+
+
+def report(records, **kwargs):
+    kwargs.setdefault('allow_legacy', True)
+    kwargs.setdefault('allow_legacy_promotion', True)
+    return _report(records, **kwargs)
 
 
 def example(markers=True):

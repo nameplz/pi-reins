@@ -68,7 +68,7 @@ class ReportV3Tests(unittest.TestCase):
         # Astra #10 counterexample: public_contract_status='grader_invalid' + upstream_status='pass' must NOT count as functional pass!
         r_stock = _make_row('t1', 'stock', 1, 'pass', public_status='grader_invalid', upstream_status='pass', integrity_status='violation')
         r_codex = _make_row('t1', 'codex', 1, 'pass', public_status='pass', upstream_status='pass', integrity_status='pass')
-        summary = rep.report([header, r_stock, r_codex])
+        summary = rep.report([header, r_stock, r_codex], allow_legacy=True)
         self.assertIsNone(summary['arms']['stock']['functional_pass_rate'])
         self.assertEqual(summary['arms']['stock']['strict_pass_rate'], 0.0)
         self.assertEqual(summary['paired']['functional']['comparable_pairs'], 0)
@@ -80,7 +80,7 @@ class ReportV3Tests(unittest.TestCase):
         local_hdr = dict(header, suite='medium-dev')
         r_not_run = _make_row('t1', 'stock', 1, 'scope_violation', functional_status='not_run')
         r_ok = _make_row('t1', 'codex', 1, 'pass', functional_status='pass')
-        s_local = rep.report([local_hdr, r_not_run, r_ok])
+        s_local = rep.report([local_hdr, r_not_run, r_ok], allow_legacy=True)
         self.assertIsNone(s_local['arms']['stock']['functional_pass_rate'])
 
     def test_counterexample_25_partial_usage_is_lower_bound_only_and_budgeted_rate_uses_functional(self):
@@ -94,7 +94,7 @@ class ReportV3Tests(unittest.TestCase):
                               functional_status='pass', usage_status='partial')
         r_complete = _make_row('t1', 'codex', 1, 'pass', inp=100_000, cr=500_000, out=10_000,
                                functional_status='pass', usage_status='complete')
-        summary = rep.report([header, r_partial, r_complete])
+        summary = rep.report([header, r_partial, r_complete], allow_legacy=True)
         self.assertIsNone(summary['arms']['stock']['api_equivalent_cost_usd'])
         self.assertAlmostEqual(summary['arms']['stock']['observed_api_cost_lower_bound_usd'], 0.0000302, places=7)
         # Functional pass + scope_violation must yield budgeted_success_rate == 1.0!
@@ -117,6 +117,9 @@ class ReportV3Tests(unittest.TestCase):
             _make_row('t1', 'stock', 1, 'pass'),
             _make_row('t1', 'codex', 1, 'pass'),
         ]
+        # Default allow_legacy=False must reject non-v3 header (#26)
+        with self.assertRaises(ValueError):
+            rep.report(rows)
         with self.assertRaises(ValueError):
             rep.report(rows, allow_legacy=False)
         res = rep.report(rows, allow_legacy=True)
@@ -157,7 +160,7 @@ class ReportV3Tests(unittest.TestCase):
         rows.append(_make_row('swe-5', 'codex', 2, 'timeout', inp=None, cr=None, out=None,
                               usage_status='missing'))
 
-        summary = rep.report(rows)
+        summary = rep.report(rows, allow_legacy=True)
         self.assertEqual(summary['comparable_pairs'], 9)
         self.assertEqual(summary['coverage']['planned_pairs'], 10)
         self.assertEqual(summary['coverage']['functional_complete_pairs'], 9)

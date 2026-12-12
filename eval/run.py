@@ -101,7 +101,7 @@ def validate_admission_receipt(receipt_path, *, eval_dir, expected_plan=None):
 
 def load_resumable_state(resume_path, expected_header, scheduled, *, submission_dir=None,
                          recover_truncated_tail=False, quarantine_corrupt=False,
-                         fail_on_corrupt_tar=False):
+                         fail_on_corrupt_tar=True):
     """Validate an interrupted JSONL against expected_header and return (preserved_rows, remaining_slots).
 
     Enforces validate_header, shard executed_slots, required v3 slot_index (#6),
@@ -169,8 +169,6 @@ def load_resumable_state(resume_path, expected_header, scheduled, *, submission_
             try:
                 plan_mod.validate_submission_file(row, sub_dir)
             except ValueError as err:
-                if status in ('grader_invalid', 'grader_timeout'):
-                    continue
                 if quarantine_corrupt:
                     sub_name = row.get('submission')
                     if isinstance(sub_name, str) and '/' not in sub_name and '..' not in sub_name:
@@ -181,7 +179,7 @@ def load_resumable_state(resume_path, expected_header, scheduled, *, submission_
                             bad_path.replace(q_dir / f'{sub_name}.corrupt.{os.getpid()}')
                     continue
                 if fail_on_corrupt_tar:
-                    raise ValueError(f'corrupt submission tar for {slot!r} (pass --quarantine-corrupt to quarantine): {err}') from err
+                    raise ValueError(f'corrupt or missing submission tar for {slot!r} (pass --quarantine-corrupt to quarantine): {err}') from err
                 continue
         elif status in ('grader_invalid', 'grader_timeout'):
             continue
@@ -458,7 +456,7 @@ def grade(work, task, snapshot, env):
 
 
 def run_one(pi, agent, model, thinking, seconds, task, arm, repetition, scratch, env, *,
-            codex_bin=None, codex_env=None, slot_index=None):
+            codex_bin=None, codex_env=None, slot_index=None, submission_dir=None):
     import codex_adapter
     start = time.monotonic()
     setup_seconds = None
@@ -502,6 +500,7 @@ def run_one(pi, agent, model, thinking, seconds, task, arm, repetition, scratch,
         strict_status = 'fail'
         checks = None
         ws_diag = None
+        sub_meta = {}
 
         if outcome == 'exited' and capture.has_truncated_tail:
             # Still summarize valid LF prefix as lower-bound observed_tokens while marking invalid_jsonl (#15)
@@ -540,20 +539,48 @@ def run_one(pi, agent, model, thinking, seconds, task, arm, repetition, scratch,
                 outcome = execution_status = 'rate_limited'
             elif code == 0 and metrics['complete']:
                 execution_status = 'completed'
-                t_grade0 = time.monotonic()
-                grade_task = {**task, 'files': snapshot[0], 'editable': sorted(snapshot[1])}
-                res = ws.grade_local(
-                    grade_task, work, before_snapshot=before_snap, env=env,
-                    run_cmd=command, seconds=15, visible_pass_marker=VISIBLE_PASS,
-                )
-                grade_seconds = time.monotonic() - t_grade0
-                outcome = res['status']
-                functional_status = res['functional_status']
-                scope_status = res['scope_status']
-                constraint_status = res['constraint_status']
-                strict_status = res['strict_status']
-                checks = res['checks']
-                ws_diag = res['workspace']
+                if submission_dir is not None:
+                    import external_trial
+                    name = f"{task['id']}-{repetition}-{arm}.tar"
+                    target = Path(submission_dir) / name
+                    try:
+                        sub_sha = external_trial.pack(work, target)
+                        outcome = 'submitted'
+                        functional_status = 'not_run'
+                        scope_status = 'unknown'
+                        constraint_status = 'not_applicable'
+                        strict_status = 'ungradable'
+                        sub_meta = {
+                            'submission': name,
+                            'submission_sha256': sub_sha,
+                            'submission_bytes': target.stat().st_size,
+                        }
+                    except external_trial.PackError as err:
+                        outcome = 'submission_invalid'
+                        functional_status = 'not_run'
+                        strict_status = 'ungradable'
+                        sub_meta = {'pack_diagnostics': err.diagnostics}
+                elif not task.get('grade'):
+                    outcome = 'grader_invalid'
+                    functional_status = 'grader_error'
+                    scope_status = 'unknown'
+                    constraint_status = 'not_applicable'
+                    strict_status = 'ungradable'
+                else:
+                    t_grade0 = time.monotonic()
+                    grade_task = {**task, 'files': snapshot[0], 'editable': sorted(snapshot[1])}
+                    res = ws.grade_local(
+                        grade_task, work, before_snapshot=before_snap, env=env,
+                        run_cmd=command, seconds=15, visible_pass_marker=VISIBLE_PASS,
+                    )
+                    grade_seconds = time.monotonic() - t_grade0
+                    outcome = res['status']
+                    functional_status = res['functional_status']
+                    scope_status = res['scope_status']
+                    constraint_status = res['constraint_status']
+                    strict_status = res['strict_status']
+                    checks = res['checks']
+                    ws_diag = res['workspace']
             else:
                 outcome = execution_status = 'codex_failed' if arm == 'codex' else 'pi_failed'
 
@@ -587,6 +614,7 @@ def run_one(pi, agent, model, thinking, seconds, task, arm, repetition, scratch,
                 end_to_end_seconds=elapsed,
             ),
             'metrics': metrics,
+            **sub_meta,
         }
         if checks is not None:
             row['checks'] = checks
@@ -701,6 +729,8 @@ def main():
     parser.add_argument('--model', default=None, help='exact openai/<id> or openai-codex/<id> (restored from --plan if omitted)')
     parser.add_argument('--thinking', choices=['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], default=None)
     parser.add_argument('--suite', choices=SUITES, default=None)
+    parser.add_argument('--grade-mode', choices=('inline', 'separate', 'external_local'), default=None,
+                        help='grading mode (restored from --plan; defaults to separate for external, external_local for public local suites)')
     parser.add_argument('--stock-only', action='store_true', default=None, help='observe stock behavior; no candidate runs')
     parser.add_argument('--no-force-compact', action='store_true', default=None,
                         help='disable forced RPC compaction in stateful/resume-after-edit suites for fair Pi vs Codex comparison')
@@ -757,6 +787,7 @@ def main():
             'thinking': loaded_plan['thinking'],
             'suite': loaded_plan['suite'],
             'split': loaded_plan['split'],
+            'grade_mode': loaded_plan['grade_mode'],
             'repeats': loaded_plan['repeats'],
             'seconds': loaded_plan['seconds_per_invocation'],
             'trial_seconds': loaded_plan.get('trial_seconds'),
@@ -816,6 +847,15 @@ def main():
         parser.error('--upstream-root is required for the upstream suite')
     external = args.suite in ('swebench', 'tbench')
     codex_mode = not args.stock_only and args.candidate == 'codex'
+    if args.grade_mode is None:
+        if external:
+            args.grade_mode = 'separate'
+        elif args.suite in PUBLIC_SUITES and args.manifest is None:
+            args.grade_mode = 'external_local'
+        else:
+            args.grade_mode = 'inline'
+    external_local = (args.grade_mode == 'external_local')
+    requires_submission_dir = (external or external_local)
     if args.suite == 'compaction' and not args.stock_only and args.candidate != 'compaction_hint':
         parser.error('compaction suite requires --stock-only or --candidate compaction_hint')
     if not args.stock_only and args.candidate == 'compaction_hint' and args.suite not in ('compaction', *STATEFUL_SUITES):
@@ -839,9 +879,9 @@ def main():
         parser.error('--codex-home is required for --candidate codex')
     if args.retry_rate_limit < 0 or args.rate_limit_wait < 0:
         parser.error('--retry-rate-limit and --rate-limit-wait must be non-negative')
-    if external and not args.plan_only and (args.submission_dir is None or not args.submission_dir.is_dir()
+    if requires_submission_dir and not args.plan_only and (args.submission_dir is None or not args.submission_dir.is_dir()
                      or args.submission_dir.is_symlink() or (not args.resume and args.slot_index is None and any(args.submission_dir.iterdir()))):
-        parser.error('provide an empty --submission-dir for external tasks (or pass --resume/--slot-index); grade outside the OAuth runner')
+        parser.error('provide an empty --submission-dir for external/external_local tasks (or pass --resume/--slot-index); grade outside the OAuth runner')
     if args.suite == 'swebench' and not args.swebench_root:
         parser.error('--swebench-root is required for the swebench suite')
     if args.suite == 'tbench' and not args.tbench_root:
@@ -964,6 +1004,12 @@ def main():
             candidate_sha = {path.name: external_trial.sha256(path)
                              for path in (external_trial.CONTRACT_CHECK, external_trial.DIFF_REVIEWER)}
 
+    private_manifest_sha = None
+    if loaded_plan is not None:
+        private_manifest_sha = loaded_plan.get('private_manifest_sha256')
+    elif args.suite in PUBLIC_SUITES and SUITES[args.suite].is_file():
+        private_manifest_sha = plan_mod.sha256_file(SUITES[args.suite])
+
     planned_codex_version = codex_adapter.CODEX_VERSION_FULL if codex_mode else None
     canonical_plan = plan_mod.build_plan(
         pi_version=VERSION,
@@ -981,10 +1027,12 @@ def main():
         force_compact=(not args.no_force_compact) if args.suite in STATEFUL_SUITES else None,
         tasks=tasks,
         fixtures_sha256=hashlib.sha256(fixture_bytes).hexdigest(),
+        private_manifest_sha256=private_manifest_sha,
         template_sha256=hashlib.sha256(TEMPLATE.read_bytes()).hexdigest(),
         candidate_sha256=candidate_sha,
         scope_policy_sha256=ws.scope_policy_sha256(),
         eval_dir=ROOT / 'eval',
+        grade_mode=args.grade_mode,
         grader_sha256=(loaded_plan['grader_sha256'] if loaded_plan is not None else None),
         environment=(loaded_plan['environment'] if loaded_plan is not None else None),
         stock_only=args.stock_only,
@@ -1017,14 +1065,21 @@ def main():
         except (OSError, ValueError, TypeError) as err:
             parser.error(f'invalid --admission receipt: {err}')
 
-    # If using public-only local manifest on host (inline mode), overlay private grading scripts AFTER plan_hash is locked!
-    if args.suite in PUBLIC_SUITES and manifest_path == PUBLIC_SUITES[args.suite] and SUITES[args.suite].is_file():
+    # Only overlay private grading scripts in explicit inline mode on host; never in external_local (#4)
+    if args.grade_mode == 'inline' and args.suite in PUBLIC_SUITES and manifest_path == PUBLIC_SUITES[args.suite] and SUITES[args.suite].is_file():
         priv_by_id = {t['id']: t for t in json.loads(SUITES[args.suite].read_text(encoding='utf-8'))}
         for t in tasks:
             priv = priv_by_id.get(t['id']) or {}
             for gk in ('grade', 'functional_grade', 'constraint_grade'):
                 if gk in priv and gk not in t:
                     t[gk] = priv[gk]
+    if args.grade_mode == 'inline' and args.suite in ('medium-dev', 'maintenance', 'resume-after-edit', 'stateful'):
+        for task in tasks:
+            if args.suite in STATEFUL_SUITES:
+                if not task.get('functional_grade') or not task.get('constraint_grade'):
+                    parser.error(f'inline mode requires private functional_grade/constraint_grade on task {task["id"]!r} (use --grade-mode external_local for public runner)')
+            elif not task.get('grade'):
+                parser.error(f'inline mode requires private grade on task {task["id"]!r} (use --grade-mode external_local for public runner)')
 
     agent = args.agent_dir.resolve()
     if (agent == (Path.home() / '.pi/agent').resolve() or not (agent / 'auth.json').is_file()
@@ -1123,7 +1178,7 @@ def main():
             ),
             'source_commits': ({t['id']: t['source_commit'] for t in tasks} if args.suite == 'upstream'
                                else ({t['id']: t['source_commit'] for t in tasks} if external else None)),
-            'grade_mode': 'separate' if external else 'inline',
+            'grade_mode': canonical_plan['grade_mode'],
             'runner_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         })
         if selected_indices is not None:
@@ -1135,7 +1190,7 @@ def main():
             try:
                 preserved_rows, to_run = load_resumable_state(
                     args.resume, header, scheduled,
-                    submission_dir=args.submission_dir if external else None,
+                    submission_dir=args.submission_dir if requires_submission_dir else None,
                     recover_truncated_tail=args.recover_truncated_tail,
                     quarantine_corrupt=args.quarantine_corrupt,
                 )
@@ -1177,9 +1232,11 @@ def main():
                         pi, agent, args.model, args.thinking, args.seconds, task, arm,
                         repetition, scratch, env, sys.modules[__name__], track=args.suite,
                         force_compact=not args.no_force_compact, codex_bin=codex_bin, codex_env=codex_env,
-                        slot_index=s_idx, trial_seconds=args.trial_seconds)
+                        slot_index=s_idx, trial_seconds=args.trial_seconds,
+                        submission_dir=args.submission_dir if external_local else None)
                 return run_one(pi, agent, args.model, args.thinking, args.seconds, task, arm, repetition,
-                               scratch, env, codex_bin=codex_bin, codex_env=codex_env, slot_index=s_idx)
+                               scratch, env, codex_bin=codex_bin, codex_env=codex_env, slot_index=s_idx,
+                               submission_dir=args.submission_dir if external_local else None)
 
             for task, arm, repetition in to_run:
                 s_idx = slot_index_map[(task['id'], arm, repetition)]

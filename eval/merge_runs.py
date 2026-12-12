@@ -12,13 +12,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import plan as plan_mod
 
 
-def _expand_input_paths(input_paths: list[Path]) -> list[Path]:
+def _expand_input_paths(input_paths: list[Path], *, exclude_attempts: bool = False) -> list[Path]:
     """Expand any directory arguments in --inputs/--parts deterministically to sorted *.jsonl files (#29)."""
     expanded: list[Path] = []
     for p in input_paths:
         path = Path(p)
         if path.is_dir():
-            found = sorted(f for f in path.glob('*.jsonl') if f.is_file() and not f.is_symlink())
+            found = sorted(
+                f for f in path.glob('*.jsonl')
+                if f.is_file() and not f.is_symlink()
+                and not (exclude_attempts and f.name.endswith('.attempts.jsonl'))
+            )
             if not found:
                 raise ValueError(f'no .jsonl shard files found in directory: {path}')
             expanded.extend(found)
@@ -43,7 +47,7 @@ def merge_runs(
     plan_mod.validate_plan(plan_obj)
     if not input_paths:
         raise ValueError('at least one input JSONL file is required')
-    resolved_inputs = _expand_input_paths(input_paths)
+    resolved_inputs = _expand_input_paths(input_paths, exclude_attempts=True)
 
     rows_by_slot: dict[int, dict[str, Any]] = {}
     for path in resolved_inputs:
@@ -91,10 +95,10 @@ def merge_runs(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     # Validate attempts BEFORE publishing merged output atomically (#11)
     all_attempts: list[dict[str, Any]] = []
+    attempts_by_slot: dict[int, list[dict[str, Any]]] = {}
     merged_attempts = 0
     if attempts_paths:
         seen_attempt_keys: set[tuple[int, int]] = set()
-        attempts_by_slot: dict[int, list[int]] = {}
         for ap in _expand_input_paths(attempts_paths):
             ap_path = Path(ap)
             if not ap_path.is_file() or ap_path.is_symlink():
@@ -117,14 +121,36 @@ def merge_runs(
                 if (s_idx, att_num) in seen_attempt_keys:
                     raise ValueError(f'duplicate attempt ({s_idx}, {att_num}) in {ap_path}:{line_no}')
                 seen_attempt_keys.add((s_idx, att_num))
-                attempts_by_slot.setdefault(s_idx, []).append(att_num)
+                attempts_by_slot.setdefault(s_idx, []).append(rec)
                 all_attempts.append(rec)
-        for s_idx, nums in attempts_by_slot.items():
-            ordered = sorted(nums)
+        for s_idx, recs in attempts_by_slot.items():
+            ordered = sorted(r['attempt'] for r in recs)
             if ordered != list(range(1, len(ordered) + 1)):
                 raise ValueError(f'non-contiguous attempt numbers for slot {s_idx}: {ordered!r}')
         all_attempts.sort(key=lambda r: (r['slot_index'], r['attempt']))
         merged_attempts = len(all_attempts)
+
+    # For v3 complete runs, every merged slot must have matching ledger coverage (#11)
+    ledger_complete = bool(attempts_paths) and bool(all_attempts)
+    if ledger_complete:
+        for s_idx, row in rows_by_slot.items():
+            slot_recs = sorted(attempts_by_slot.get(s_idx, []), key=lambda r: r['attempt'])
+            if not slot_recs:
+                ledger_complete = False
+                if not allow_incomplete:
+                    raise ValueError(f'missing attempt ledger records for slot {s_idx}')
+                break
+            att_count = row.get('attempt_count')
+            if att_count is not None and att_count != len(slot_recs):
+                raise ValueError(
+                    f'attempt_count mismatch for slot {s_idx}: row={att_count}, ledger={len(slot_recs)}'
+                )
+    elif not allow_incomplete:
+        raise ValueError('v3 complete merge requires --attempts ledger files covering all slots (or pass --allow-incomplete)')
+
+    is_complete = (len(missing_slots) == 0) and ledger_complete
+    merged_header['complete'] = is_complete
+    merged_header['ledger_complete'] = ledger_complete
 
     # Atomic publish of merged JSONL
     fd, tmp_out = tempfile.mkstemp(prefix='.merge-', suffix='.jsonl', dir=output_path.parent)
@@ -163,7 +189,8 @@ def merge_runs(
         'planned_slots': expected_total,
         'merged_slots': len(rows_by_slot),
         'missing_slots': missing_slots,
-        'complete': len(missing_slots) == 0,
+        'complete': is_complete,
+        'ledger_complete': ledger_complete,
         'merged_attempts': merged_attempts,
     }
 

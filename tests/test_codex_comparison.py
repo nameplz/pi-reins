@@ -134,7 +134,7 @@ class CodexComparisonTests(unittest.TestCase):
                          'visible_check_pass_markers': 1, 'repeated_identical_read_requests': 1,
                          'assistant_reported_tokens': {'input': 500, 'output': 100, 'cacheRead': 500, 'cacheWrite': 0, 'totalTokens': 1100}}},
         ]
-        summary = report_mod.report([header, *rows])
+        summary = report_mod.report([header, *rows], allow_legacy=True)
         self.assertEqual(summary['decision'], 'head_to_head_comparison_complete')
         self.assertEqual(summary['paired_stock_wins'], 1)
         self.assertEqual(summary['paired_codex_wins'], 0)
@@ -149,7 +149,7 @@ class CodexComparisonTests(unittest.TestCase):
         rl_rows = list(rows)
         rl_rows[1] = {**rows[1], 'status': 'rate_limited', 'failure_category': 'rate_limited', 'pi_seconds': 300.0,
                       'active_seconds': 2.0, 'backoff_seconds': 298.0}
-        rl_summary = report_mod.report([header, *rl_rows])
+        rl_summary = report_mod.report([header, *rl_rows], allow_legacy=True)
         self.assertEqual(rl_summary['decision'], 'incomplete_or_interrupted')
         self.assertEqual(rl_summary['arms']['codex']['rate_limited_runs'], 1)
         self.assertEqual(rl_summary['arms']['codex']['scored_runs'], 1)
@@ -277,13 +277,21 @@ class CodexComparisonTests(unittest.TestCase):
 
             tasks = [{'id': 't1'}, {'id': 't2'}]
             scheduled = list(run.plan(tasks, 1, candidate='codex'))
-            preserved, remaining = run.load_resumable_state(interrupted, header, scheduled, submission_dir=subs)
+            # Default aborts on corrupt tar before calling any model (#13)
+            with self.assertRaises(ValueError):
+                run.load_resumable_state(interrupted, header, scheduled, submission_dir=subs)
+            self.assertTrue(bad_tar.exists())
+            self.assertTrue(good_tar.exists())
+
+            # With quarantine_corrupt=True: quarantines bad tar and requeues it cleanly
+            preserved, remaining = run.load_resumable_state(
+                interrupted, header, scheduled, submission_dir=subs, quarantine_corrupt=True,
+            )
             self.assertEqual([(r['task'], r['arm'], r['repetition']) for r in preserved], [('t1', 'stock', 1)])
             self.assertEqual([(t['id'], arm, rep) for t, arm, rep in remaining], [
                 ('t1', 'codex', 1), ('t2', 'codex', 1), ('t2', 'stock', 1),
             ])
-            # v3 (P2-2): corrupt tar must NOT be auto-deleted during resume validation
-            self.assertTrue(bad_tar.exists())
+            self.assertFalse(bad_tar.exists())
             self.assertTrue(good_tar.exists())
 
             # Mismatched plan_hash must be rejected

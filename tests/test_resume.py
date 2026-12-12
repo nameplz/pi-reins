@@ -132,10 +132,9 @@ class ResumeHardeningTests(unittest.TestCase):
                 },
             ]
             p.write_text('\n'.join(json.dumps(r) for r in rows) + '\n', encoding='utf-8')
-            # Default: not deleted
-            preserved, remaining = run.load_resumable_state(p, header, scheduled, submission_dir=subs)
-            self.assertEqual(len(preserved), 0)
-            self.assertEqual(len(remaining), 4)
+            # Default: aborts BEFORE calling any model and does not delete corrupt tar (#13)
+            with self.assertRaises(ValueError):
+                run.load_resumable_state(p, header, scheduled, submission_dir=subs)
             self.assertTrue(corrupt.exists())
 
             # With quarantine_corrupt=True: moved to .quarantine/ so pack() can recreate cleanly

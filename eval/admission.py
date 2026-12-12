@@ -213,6 +213,8 @@ def _gate_dev_fixtures_and_mutants(obs: _AuditObserver) -> tuple[bool, dict[str,
         sys.executable, '-B', '-m', 'unittest',
         'tests.test_medium_dev',
         'tests.test_v3_fixtures.V3FixturesAndMutantsTests.test_medium_dev_graders_kill_all_twelve_mutants_individually',
+        'tests.test_review3_reentry.Review3ReentryTests.test_public_runner_submit_and_local_grade_roundtrip',
+        'tests.test_review3_reentry.Review3ReentryTests.test_public_resume_after_edit_submits_without_keyerror_and_grades_privately',
         '-v',
     ], timeout=90)
     tail = (proc.stderr or proc.stdout).strip().splitlines()[-3:]

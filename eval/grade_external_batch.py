@@ -61,8 +61,13 @@ def main():
     with args.output.open('x', encoding='utf-8') as report:
         print(json.dumps(header), file=report, flush=True)
         for row in rows:
-            # Allow re-grading grader_invalid / grader_timeout rows with valid submission tar (#13)
-            if row['status'] not in ('submitted', 'grader_invalid', 'grader_timeout'):
+            # Allow re-grading submitted/grader_invalid/grader_timeout rows AND rows where only public_contract/upstream is invalid (#10, #13)
+            needs_grading = (
+                row.get('status') in ('submitted', 'grader_invalid', 'grader_timeout')
+                or row.get('public_contract_status') in ('grader_invalid', 'grader_timeout')
+                or row.get('upstream_status') in ('grader_invalid', 'grader_timeout')
+            )
+            if not needs_grading:
                 print(json.dumps(row), file=report, flush=True)
                 continue
             if is_v3_plan:
@@ -116,6 +121,7 @@ def main():
             row.update(status=graded['status'], failure_category=graded['failure_category'])
             for field in (
                 'restored_test_paths',
+                'scope_status',
                 'integrity_status',
                 'integrity_violations',
                 'strict_status',

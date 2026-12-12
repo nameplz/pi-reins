@@ -30,6 +30,7 @@ RUNNER_BUNDLE_FILES = (
 GRADER_BUNDLE_FILES = (
     'external_grade.py',
     'grade_external_batch.py',
+    'local_grade.py',
     'swebench_contracts.py',
     'pytest_results.py',
     'workspace.py',
@@ -54,6 +55,7 @@ PLAN_HASH_FIELDS = (
     'task_ids',
     'task_fingerprints',
     'fixtures_sha256',
+    'private_manifest_sha256',
     'template_sha256',
     'candidate_sha256',
     'scope_policy_sha256',
@@ -230,6 +232,7 @@ def build_plan(
     scope_policy_sha256: str,
     eval_dir: Path,
     grade_mode: str | None = None,
+    private_manifest_sha256: str | None = None,
     grader_sha256: dict[str, str] | None = None,
     environment: dict[str, Any] | None = None,
     stock_only: bool = False,
@@ -237,8 +240,13 @@ def build_plan(
 ) -> dict[str, Any]:
     """Create a complete canonical v3 experiment plan."""
     if grade_mode is None:
-        grade_mode = 'separate' if suite in ('swebench', 'tbench') else 'inline'
-    if grade_mode not in ('inline', 'separate'):
+        if suite in ('swebench', 'tbench'):
+            grade_mode = 'separate'
+        elif suite in ('medium-dev', 'resume-after-edit'):
+            grade_mode = 'external_local'
+        else:
+            grade_mode = 'inline'
+    if grade_mode not in ('inline', 'separate', 'external_local'):
         raise ValueError(f'invalid grade_mode: {grade_mode!r}')
 
     schedule = build_schedule(tasks, repeats, stock_only=stock_only, candidate=candidate)
@@ -274,6 +282,7 @@ def build_plan(
         'task_ids': [t['id'] for t in tasks],
         'task_fingerprints': {t['id']: task_fingerprint(t) for t in tasks},
         'fixtures_sha256': fixtures_sha256,
+        'private_manifest_sha256': private_manifest_sha256,
         'template_sha256': template_sha256,
         'candidate_sha256': candidate_sha256,
         'scope_policy_sha256': scope_policy_sha256,
@@ -295,7 +304,7 @@ def validate_plan(plan: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(f'unsupported plan_schema: {plan.get("plan_schema")!r}')
     if plan.get('metrics_schema') != METRICS_SCHEMA:
         raise ValueError(f'unsupported metrics_schema: {plan.get("metrics_schema")!r}')
-    if plan.get('grade_mode') not in ('inline', 'separate'):
+    if plan.get('grade_mode') not in ('inline', 'separate', 'external_local'):
         raise ValueError(f'invalid or missing grade_mode: {plan.get("grade_mode")!r}')
 
     repeats = plan.get('repeats')
@@ -318,6 +327,9 @@ def validate_plan(plan: dict[str, Any]) -> dict[str, Any]:
         val = plan.get(digest_key)
         if not isinstance(val, str) or not HEX64_RE.match(val):
             raise ValueError(f'missing or invalid {digest_key}: {val!r}')
+    priv_sha = plan.get('private_manifest_sha256')
+    if priv_sha is not None and (not isinstance(priv_sha, str) or not HEX64_RE.match(priv_sha)):
+        raise ValueError(f'invalid private_manifest_sha256: {priv_sha!r}')
 
     runner_bundle = plan.get('runner_bundle_sha256')
     if not isinstance(runner_bundle, dict) or set(runner_bundle) != set(RUNNER_BUNDLE_FILES):

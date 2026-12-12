@@ -880,7 +880,7 @@ def create_quote(items, *, customer_bps=0, currency='USD'):
              'status': 'grade_failed', 'failure_category': 'constraint_forgotten',
              'metrics': {'assistant_reported_tokens': {'totalTokens': 2000}, 'tool_calls': 6, 'tool_errors': 0}},
         ]
-        cal_out = report_mod.report(cal_rows)
+        cal_out = report_mod.report(cal_rows, allow_legacy=True, allow_legacy_promotion=True)
         self.assertEqual(cal_out['arms']['stock']['pass_rate'], 0.5)
         self.assertEqual(cal_out['arms']['stock']['tokens_per_solved'], 3000.0)
         self.assertEqual(cal_out['arms']['stock']['failure_categories'], {'constraint_forgotten': 1})
@@ -888,8 +888,8 @@ def create_quote(items, *, customer_bps=0, currency='USD'):
 
         for status, kind in [('grader_invalid', 'patch_apply_failed'), ('scope_violation', 'scope_violation')]:
             invalid = [*cal_rows[:-1], dict(cal_rows[-1], status=status, failure_category=kind)]
-            self.assertEqual(report_mod.report(invalid)['calibration_candidates'], [])
-        self.assertEqual(report_mod.report(cal_rows[:1] + cal_rows[-1:])['calibration_candidates'], [])
+            self.assertEqual(report_mod.report(invalid, allow_legacy=True, allow_legacy_promotion=True)['calibration_candidates'], [])
+        self.assertEqual(report_mod.report(cal_rows[:1] + cal_rows[-1:], allow_legacy=True, allow_legacy_promotion=True)['calibration_candidates'], [])
 
         # Paired v2 A/B gate passes when candidate achieves >= 2 paired functional wins without overhead
         ab_rows = [
@@ -903,7 +903,7 @@ def create_quote(items, *, customer_bps=0, currency='USD'):
             ab_rows.append({'arm': 'template', 'task': 'demo__calc-1', 'repetition': rep, 'pi_seconds': 42,
                             'status': 'pass', 'failure_category': None,
                             'metrics': {'assistant_reported_tokens': {'totalTokens': 5200}, 'tool_calls': 9, 'tool_errors': 0}})
-        ab_out = report_mod.report(ab_rows)
+        ab_out = report_mod.report(ab_rows, allow_legacy=True, allow_legacy_promotion=True)
         self.assertEqual(ab_out['paired_exposed_functional_wins'], 2)
         self.assertEqual(ab_out['decision'], 'pilot_gate_passed_not_a_default_change')
         self.assertEqual(ab_out['arms']['stock']['failure_categories'], {'localization_miss': 2})

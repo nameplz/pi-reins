@@ -288,9 +288,23 @@ for e in events:
                 shard.write_text(json.dumps(hdr) + '\n' + json.dumps(row) + '\n', encoding='utf-8')
                 shards.append(shard)
 
+            att_path = root / 'ext.attempts.jsonl'
+            att_lines = [
+                json.dumps({
+                    'type': 'attempt', 'plan_hash': plan_obj['plan_hash'],
+                    'slot_index': s['slot_index'], 'task': s['task'], 'arm': s['arm'],
+                    'repetition': s['repetition'], 'attempt': 1, 'status': 'submitted',
+                })
+                for s in plan_obj['schedule']
+            ]
+            att_path.write_text('\n'.join(att_lines) + '\n', encoding='utf-8')
             merged = root / 'merged_ext.jsonl'
-            summary = merge_runs.merge_runs(plan_obj, shards, merged, submission_dir=host_subs)
+            summary = merge_runs.merge_runs(
+                plan_obj, shards, merged, submission_dir=host_subs,
+                attempts_paths=[att_path], attempts_output=root / 'merged_ext.attempts.jsonl',
+            )
             self.assertTrue(summary['complete'])
+            self.assertTrue(summary['ledger_complete'])
             self.assertEqual(summary['grade_mode'], 'separate')
             self.assertEqual(len(receipt_log.read_text(encoding='utf-8').splitlines()), 2)
 

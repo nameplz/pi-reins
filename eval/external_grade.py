@@ -105,7 +105,7 @@ def restore_workspace_tests(work, original, private, *, task_id=None, return_det
     return changes
 
 
-def _run_pytest_group(work, targets, category, env, *, debug=False):
+def _run_pytest_group(work, targets, category, env, *, debug=False, expected_xfails=None):
     """Run pytest with trusted plugin path and strict collection/execution verification (#9)."""
     eval_dir = str(Path(__file__).resolve().parent)
     with tempfile.NamedTemporaryFile(prefix='reins-pytest-', suffix='.json', delete=False) as tf:
@@ -134,6 +134,14 @@ def _run_pytest_group(work, targets, category, env, *, debug=False):
             failed_n = report.get('failed', 0)
             errors_n = report.get('errors', 0)
             skipped_n = report.get('skipped', 0)
+            xfailed_n = report.get('xfailed', 0)
+            xpassed_n = report.get('xpassed', 0)
+            node_outcomes = report.get('node_outcomes') or {}
+            allowed_xf = set(expected_xfails or ())
+            unexpected_xf = [
+                nid for nid, out in node_outcomes.items()
+                if out in ('xfail', 'xpass') and nid not in allowed_xf
+            ]
             rep_exit = report.get('exit_code')
             if not report.get('report_present'):
                 status, failure = 'grader_invalid', 'pytest_report_missing'
@@ -141,6 +149,9 @@ def _run_pytest_group(work, targets, category, env, *, debug=False):
                 status, failure = 'grader_invalid', 'zero_tests_collected'
             elif executed < collected or skipped_n > 0:
                 status, failure = 'grader_invalid', 'unexpected_skips_or_partial_execution'
+            elif unexpected_xf or ((xfailed_n > 0 or xpassed_n > 0) and not allowed_xf):
+                report['unexpected_xfail_xpass'] = unexpected_xf
+                status, failure = 'grader_invalid', 'unexpected_xfail_or_xpass'
             elif rep_exit != code or (code == 0 and (failed_n > 0 or errors_n > 0)):
                 status, failure = 'grader_invalid', 'pytest_exit_code_inconsistent'
             else:

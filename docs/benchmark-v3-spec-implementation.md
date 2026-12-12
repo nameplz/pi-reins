@@ -44,13 +44,28 @@ Implemented the full **P0 → P1 → P2** v3 benchmark overhaul (`/tmp/astra-v3-
 | 29 | `--parts <dir>` expansion & `--manifest` support | `eval/merge_runs.py` deterministically expands directory inputs (`sorted(dir.glob('*.jsonl'))`) for `--inputs`/`--parts`; `eval/run.py` supports `--manifest` on any suite and restores settings from `--plan`. | Integration tested (`test_runner_integration.py`) |
 | 30 | `ENOSPC` partial bytes & honest verification scope | `external_trial.pack()` records `archive_bytes_written` from `.part` BEFORE unlinking on `ENOSPC` (verified with 500-byte write before `ENOSPC`); verification scope below explicitly distinguishes executed vs non-executed checks. | Unit tested (`test_export_submission.py`) |
 
-## 2. Verification Summary (Distinguished by Scope)
+## 2. Astra 3rd-Review Blocking Fixes (4 Targeted Fixes)
 
-- **Unit & Integration Tests (`npm test`)**: **98/98** passing (`11.287s`), including all 1st and 2nd review counterexample regression tests; `git diff --check` clean (0 issues).
+1. **Public Runner → Submission Tar + Turn Evidence → Unauthenticated `local_grade.py` Pipeline (#4, #5, #12, #27)**:
+   - Added `grade_mode="external_local"` as the default for public local suites (`medium-dev`, `resume-after-edit`), pinned `local_grade.py` in `GRADER_BUNDLE_FILES` and `private_manifest_sha256` in `PLAN_HASH_FIELDS`.
+   - `eval/run.py` (`run_one`) and `eval/stateful_trial.py` (`run_stateful_trial`) pack submission tarballs (+ `phase_status` turn evidence) with `status="submitted"`, `strict_status="ungradable"` when `submission_dir` is set; inline calls missing required private `grade` or `functional_grade`/`constraint_grade` fail pre-flight in `run.py` or return explicit `grader_invalid` (never `pass` or `invalid_jsonl`).
+   - `eval/local_grade.py` verifies `--plan`, `grader` role bundle (including `local_grade.py`), `private_manifest_sha256`, slot identity, and tar SHA-256 before running hidden grading in an isolated ScoringCopy.
+2. **Resume, Attempt Ledger, Merge, Batch Grading & Report Integrity (#6, #10, #11, #13, #26, #29)**:
+   - `eval/run.py` (`load_resumable_state`) defaults `fail_on_corrupt_tar=True` for all tar-backed statuses (`submitted`, `grader_invalid`, `grader_timeout`) so corrupt tars abort before any model call unless `--quarantine-corrupt` is explicitly passed; valid tars are preserved for re-grading.
+   - `eval/merge_runs.py` excludes `*.attempts.jsonl` from `--parts <dir>` shard expansion and requires full attempt ledger coverage for `complete=True`.
+   - `eval/report.py` enforces `executed_slots`, requires non-empty slot-matched attempt ledgers for v3 `head_to_head_comparison_complete`, and defaults `allow_legacy=False, allow_legacy_promotion=False`.
+   - `eval/grade_external_batch.py` re-grades rows where `public_contract_status` or `upstream_status` is `grader_invalid`/`grader_timeout` (even when top-level `status == 'pass'`) and forwards `scope_status`.
+3. **Same-File Export Protection & Receipt Path Guard (#14)**:
+   - `eval/export_submission.py` preserves unique files (`source_cleaned=False`) when `src_tar` and destination resolve to the same file even with `remove_source=True`, and rejects `receipt_path` colliding with `src_tar` or destination tar.
+4. **Unexpected `xfail`/`xpass` Rejection (#9)**:
+   - `eval/external_grade.py` treats unexpected `xfail`/`xpass` node outcomes from `pytest_results.py` as `grader_invalid` (`unexpected_xfail_or_xpass`), never `pass`.
+
+## 3. Verification Summary (Distinguished by Scope)
+
+- **Unit & Integration Tests (`npm test`)**: **103/103** passing (`12.906s`), including `tests/test_review3_reentry.py` covering all 4 re-entry criteria (public runner → `local_grade.py` reference pass / `max(s)` mutant fail, public 2-turn `resume-after-edit` submit → private grade, 2× `--resume` with 0 duplicate stub calls, ledger/shard/corrupt-tar guards, same-file export preservation, unexpected `xfail`, and SWE batch re-grade + `scope_status` forwarding); `git diff --check` clean.
 - **Docker Images Rebuilt & Verified Locally (`--network none`)**:
-  - `pi-reins-runner:v3`: verified `18` files under `/opt/reins/eval`, `banned: []`, `leaked_keys: []`, `holdouts: []`.
-  - `pi-reins-grader:v3`: verified clean imports of `external_grade`, `pytest_results`, `swebench_contracts`.
-  - **Host ↔ Runner Plan Equivalence**: generated Dev `medium-dev` plan on host (`plan_hash: 8579432c30f21e9fb89f6a38e2ecf79aed9a5330d62fc9aff4c2538e0c19daef`, `fixtures_sha256: b9f6037d176c1f1241098e8d876bd707bb2416f4bd237c301cd4a185b69ff2a6`) and confirmed inside `pi-reins-runner:v3` (`--network none`) that `plan.load_plan`, `plan.verify_role_bundle(..., role='runner')`, and `sha256(/opt/reins/eval/public/medium_dev.json)` match identically.
+  - `pi-reins-runner:v3`: verified host-generated Dev `medium-dev` `external_local` plan (`plan_hash: 406ebbed34562b27061573f91e76c586c2a132ece1cf9d0f489ee877813b1325`, `fixtures_sha256: b9f6037d176c1f1241098e8d876bd707bb2416f4bd237c301cd4a185b69ff2a6`, `private_manifest_sha256: e0423235ed71c96b75ee0baffaae8f4cb5ff0a63ea1769d4bc2e7ef458bd5b2b`) validates identically inside `pi-reins-runner:v3`.
+  - `pi-reins-grader:v3`: verified real `pytest` execution of `pytest.xfail()` via `external_grade._run_pytest_group` returns `grader_invalid` (`unexpected_xfail_or_xpass`, `node_outcomes={'test_z.py::test_z': 'xfail'}`), and clean import of `local_grade`.
 - **Plan-Bound Dev-Only Offline Admission Gate (`python3 eval/admission.py --plan <dev-plan> --require-docker`)**:
-  - **`admitted: true`**, `plan_hash` matches host plan, `holdout_touched: false`, `live_model_calls: 0`, `runner_image_ok: true`, `grader_image_ok: true`, all 7 mandatory gates passed, and `run.validate_admission_receipt(..., expected_plan=p)` succeeded.
-- **Not Executed (By Policy)**: Zero live OAuth/provider model calls; zero holdout data reads; zero live external SWE-bench container runs; zero external `git push`.
+  - **`admitted: true`**, `plan_hash` matches host plan (`406ebbed...`), `holdout_touched: false`, `live_model_calls: 0`, all 7 mandatory gates passed (including public runner → submission → `local_grade.py` round-trip tests in `dev_fixtures_and_mutants`).
+- **Not Executed (By Policy)**: Zero live OAuth/provider model calls; zero holdout data reads; zero live external SWE-bench repository container runs; zero external `git push`.

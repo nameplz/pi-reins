@@ -390,8 +390,8 @@ def report(
     *,
     pricing: dict[str, Any] | None = None,
     attempts: list[dict[str, Any]] | None = None,
-    allow_legacy: bool = True,
-    allow_legacy_promotion: bool = True,
+    allow_legacy: bool = False,
+    allow_legacy_promotion: bool = False,
 ):
     if not records or records[0].get('type') != 'experiment':
         raise ValueError('expected one experiment header followed by run metrics')
@@ -416,10 +416,11 @@ def report(
     if enabled_arms not in (ARMS, ('stock',), ('stock', 'compaction_hint'), ('stock', 'behavior_probe'),
                             ('stock', 'diff_reviewer'), ('stock', 'contract_check'), ('stock', 'codex')):
         raise ValueError('unsupported experiment arms')
+    shard_slots = set(header['executed_slots']) if (is_v3 and header.get('executed_slots') is not None) else None
     pairs = {(task, n): {} for task in task_ids for n in range(1, repetitions + 1)}
     for row in runs:
         if is_v3:
-            plan_mod.validate_slot(row, header, require_slot_index=True)
+            plan_mod.validate_slot(row, header, executed_slots=shard_slots, require_slot_index=True)
         arm, key = row['arm'], (row['task'], row['repetition'])
         if arm not in enabled_arms or key not in pairs or arm in pairs[key]:
             raise ValueError('invalid or duplicate task/repetition/arm')
@@ -434,21 +435,42 @@ def report(
 
     arms = {arm: arm_metrics([r for r in runs if r['arm'] == arm], rates=rates, suite=suite_name, is_v3=is_v3) for arm in enabled_arms}
     attempt_summary = None
+    ledger_complete = not is_v3
     if attempts is not None:
+        attempts_by_slot: dict[int, list[dict[str, Any]]] = {}
         if is_v3:
             seen_att = set()
             for a in attempts:
                 if a.get('plan_hash') != header['plan_hash']:
                     raise ValueError('attempt ledger plan_hash does not match experiment header')
-                s_idx, _ = plan_mod.validate_slot(a, header, require_slot_index=True)
+                s_idx, _ = plan_mod.validate_slot(a, header, executed_slots=shard_slots, require_slot_index=True)
                 att_num = a.get('attempt')
                 if type(att_num) is not int or att_num < 1 or (s_idx, att_num) in seen_att:
                     raise ValueError(f'invalid or duplicate attempt ({s_idx}, {att_num!r}) in attempts ledger')
                 seen_att.add((s_idx, att_num))
+                attempts_by_slot.setdefault(s_idx, []).append(a)
+            for s_idx, recs in attempts_by_slot.items():
+                ordered = sorted(r['attempt'] for r in recs)
+                if ordered != list(range(1, len(ordered) + 1)):
+                    raise ValueError(f'non-contiguous attempt numbers for slot {s_idx}: {ordered!r}')
+            ledger_complete = bool(runs) and bool(attempts)
+            if ledger_complete:
+                for row in runs:
+                    s_idx = row['slot_index']
+                    slot_recs = sorted(attempts_by_slot.get(s_idx, []), key=lambda r: r['attempt'])
+                    if not slot_recs:
+                        ledger_complete = False
+                        break
+                    att_count = row.get('attempt_count')
+                    if att_count is not None and att_count != len(slot_recs):
+                        raise ValueError(
+                            f'attempt_count mismatch for slot {s_idx}: row={att_count}, ledger={len(slot_recs)}'
+                        )
         attempt_summary = {
             'total_attempts': len(attempts),
             'statuses': dict(Counter(a.get('status') for a in attempts)),
             'total_retry_wait_seconds': round(sum(float(a.get('retry_wait_seconds') or 0.0) for a in attempts), 3),
+            'ledger_complete': ledger_complete,
         }
 
     pricing_meta = {
@@ -574,7 +596,7 @@ def report(
             task: {arm: arm_metrics([r for r in runs if r['task'] == task and r['arm'] == arm], rates=rates, suite=suite_name, is_v3=is_v3) for arm in enabled_arms}
             for task in task_ids
         }
-        fully_complete = all_scored and len(func_complete) == len(pairs)
+        fully_complete = all_scored and len(func_complete) == len(pairs) and ledger_complete
         decision = 'head_to_head_comparison_complete' if fully_complete else 'incomplete_or_interrupted'
         if fully_complete and integrity_violation_count > 0:
             decision = 'head_to_head_complete_with_integrity_violations'
