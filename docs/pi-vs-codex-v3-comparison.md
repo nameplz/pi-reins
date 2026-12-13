@@ -1,6 +1,6 @@
 # Stock Pi 1.9.1 vs Stock Codex CLI 0.174.0 — v3 Paired A/B Comparison
 
-Head-to-head paired A/B comparison on `pi-reins` (`main`, commit `6bc9407`) comparing **stock Pi 1.9.1** (`stock`) against **stock Codex CLI 0.174.0** (`codex`) under identical model (`openai/gpt-6.2-sol`, `medium` reasoning), plan-bound Dev-only admission gates (`admitted: true`, `holdout_touched: false`, `live_model_calls: 0`), isolated non-root public Docker runner (`pi-reins-runner:v3` + Squid egress allowlist), per-slot SHA-256 export with fsynced receipts (`eval/export_submission.py`), and credential-free network-disabled independent grading (`pi-reins-grader:v3`, `--network none`).
+Head-to-head paired A/B comparison on `pi-reins` (`main`, commit `6bc9407`, plus offline `dask==2023.5.0` grader re-grade with 0 additional model calls) comparing **stock Pi 1.9.1** (`stock`) against **stock Codex CLI 0.174.0** (`codex`) under identical model (`openai/gpt-6.2-sol`, `medium` reasoning), plan-bound Dev-only admission gates (`admitted: true`, `holdout_touched: false`, `live_model_calls: 0`), isolated non-root public Docker runner (`pi-reins-runner:v3` + Squid egress allowlist), per-slot SHA-256 export with fsynced receipts (`eval/export_submission.py`), and credential-free network-disabled independent grading (`pi-reins-grader:v3`, `--network none`).
 
 All figures below are reported directly from `eval/report.py --attempts <ledger> --pricing eval/pricing.json` (`pricing.json` v`2026.12.1`, `Decimal` arithmetic: Input `$2.00/1M`, Cache Read `$0.10/1M`, Output `$10.00/1M`).
 
@@ -12,10 +12,10 @@ All figures below are reported directly from `eval/report.py --attempts <ledger>
 |---|---|---|---:|---|---|---|
 | `medium-dev` | `dev` | `external_local` | 16 / 16 (8 pairs) | `ff1ebdd6d11e` | `admitted: true` | `head_to_head_comparison_complete` |
 | `resume-after-edit` | `dev` | `external_local` (`--no-force-compact`) | 20 / 20 (10 pairs) | `3e4d1ec0e2e6` | `admitted: true` | `head_to_head_comparison_complete` |
-| `swebench` | `dev` | `separate` (dual-graded) | 20 / 20 (10 pairs) | `b2398ed897b3` | `admitted: true` | `incomplete_or_interrupted`\* |
-| **Total** | **`dev`** | — | **56 / 56 (28 pairs)** | — | **3/3 `admitted: true`** | **24/28 comparable pairs** |
+| `swebench` | `dev` | `separate` (dual-graded, `dask` re-graded) | 20 / 20 (10 pairs) | `b2398ed897b3` | `admitted: true` | `incomplete_or_interrupted`\* |
+| **Total** | **`dev`** | — | **56 / 56 (28 pairs)** | — | **3/3 `admitted: true`** | **26/28 comparable pairs** |
 
-\* On `swebench`, all 20/20 trials executed and all 18/18 submitted tarballs were SHA-256 exported and graded, with complete attempt ledgers (`ledger_complete: true`). `report.py` marks `swebench` as `incomplete_or_interrupted` (`functional_complete_pairs: 6/10`) because v3's strict pytest node-level grader rejected 6 rows as `grader_invalid` (`unexpected_skips_or_partial_execution` from optional `dask`-dependent regression tests skipped in `pi-reins-grader:v3`) and 2 Pi rows timed out at 300s (`pydata__xarray-6992`). See Section 2.1 for the full per-task breakdown.
+\* On `swebench`, all 20/20 trials executed and all 18/18 submitted tarballs were SHA-256 exported and offline-graded (`--network none`), with complete attempt ledgers (`ledger_complete: true`). After pinning `dask==2023.5.0` (and its transitive dependencies) in `eval/docker/Grader.Dockerfile` and offline re-grading the existing 18 submissions (`swebench.dask-regraded.jsonl`, 0 additional OAuth/model calls), `grader_invalid` dropped from **6 → 0** (`0` skipped `pass_to_pass` tests across all 18 submissions). `report.py` still marks `swebench` as `incomplete_or_interrupted` (`functional_complete_pairs: 8/10`, not `head_to_head_comparison_complete`) solely because 2 Pi trials timed out at 300s (`pydata__xarray-6992#rep1,2`: `timeout_vs_grade_failed`). See Sections 2.2 and 2.3 for the per-task breakdown and pre/post-`dask` delta.
 
 ---
 
@@ -29,20 +29,37 @@ All figures below are reported directly from `eval/report.py --attempts <ledger>
 | **`medium-dev`** | Codex (`codex`) | 8 | **8/8 (100.0%)** | **8/8 (100.0%)** | N/A | **8/8 (100.0%)** | 8/8 (100.0%) | 0 | 8/8 both pass (0–0) |
 | **`resume-after-edit`** | Pi (`stock`) | 10 | **10/10 (100.0%)** | **10/10 (100.0%)** | **10/10 (100.0%)** | **10/10 (100.0%)** | 10/10 (100.0%) | 0 | 10/10 both pass (0–0) |
 | **`resume-after-edit`** | Codex (`codex`) | 10 | **10/10 (100.0%)** | **10/10 (100.0%)** | **10/10 (100.0%)** | **10/10 (100.0%)** | 10/10 (100.0%) | 0 | 10/10 both pass (0–0) |
-| **`swebench`**\* | Pi (`stock`) | 10 (6 gradable) | 2/6 (33.33%) | 8/8 (100.0%) | N/A | 0/6 (0.0%) | 2/6 (33.33%) | **0** | 6 comparable: 2 both pass, 4 both fail (0–0) |
-| **`swebench`**\* | Codex (`codex`) | 10 (6 gradable) | 2/6 (33.33%) | 10/10 (100.0%) | N/A | 0/6 (0.0%) | 2/6 (33.33%) | **2** (`xarray/testing.py`) | 6 comparable: 2 both pass, 4 both fail (0–0) |
+| **`swebench`**\* | Pi (`stock`) | 10 (8 gradable) | **4/8 (50.0%)** | 8/8 (100.0%) | N/A | 0/8 (0.0%) | **2/8 (25.0%)** | **0** | 8 comparable: **Pi 1–0** (3 both pass, 4 both fail) / Strict 0–0 |
+| **`swebench`**\* | Codex (`codex`) | 10 (10 gradable) | 3/10 (30.0%) | 10/10 (100.0%) | N/A | 0/10 (0.0%) | 2/10 (20.0%) | **2** (`xarray/testing.py`) | 8 comparable: **Pi 1–0** (3 both pass, 4 both fail) / Strict 0–0 |
 
-\* On `swebench`, `report.py` computes `functional_pass_rate`, `upstream_pass_rate`, and `strict_pass_rate` over the 6 gradable trials per arm (`0.3333` / `0.3333` / `0.0`), excluding the 4 `excluded_pairs` (`pydata__xarray-6992#rep1,2`: `timeout_vs_grader_invalid`; `pydata__xarray-7229#rep1,2`: `grader_invalid_vs_grader_invalid`). Top-level `pass_rate` over all 10 scored rows is `0.2` (2/10) for both arms.
+\* On `swebench` (`swebench.dask-regraded.report.json`), `report.py` computes `functional_pass_rate`, `upstream_pass_rate`, and `strict_pass_rate` over each arm's gradable trials (**8** for Pi: `0.5` / `0.25` / `0.0`; **10** for Codex: `0.3` / `0.2` / `0.0`), excluding the 2 `excluded_pairs` (`pydata__xarray-6992#rep1,2`: `timeout_vs_grade_failed`). Top-level `pass_rate` over all 10 scored rows is `0.2` (2/10) for both arms. Across all **26 comparable pairs** (`8 + 10 + 8`), Pi leads **1–0** on functional accuracy (`21` both pass, `4` both fail, `1` Pi win on `pydata__xarray-7229#rep1`) and ties **0–0** on strict (`18` both pass, `8` both fail).
 
-### 2.2 SWE-bench Dual-Graded Per-Task Breakdown (`pi-reins-grader:v3`)
+### 2.2 SWE-bench Dual-Graded Per-Task Breakdown (`pi-reins-grader:v3` with `dask==2023.5.0`)
 
 | Task ID | Pi Public Contract | Codex Public Contract | Pi Upstream | Codex Upstream | Pi Integrity | Codex Integrity | Grader Evidence Notes |
 |---|---|---|---|---|---|---|---|
 | `pytest-dev__pytest-10356` | 0/2 (`grade_failed`) | 0/2 (`grade_failed`) | 0/2 (`grade_failed`) | 0/2 (`grade_failed`) | 2/2 `pass` | 2/2 `pass` | Both passed `pass_to_pass` (`0` skipped), failed MRO mark contract & `fail_to_pass`. |
 | `pylint-dev__pylint-8898` | **2/2 (`pass`)** | **2/2 (`pass`)** | 0/2 (`grade_failed`) | 0/2 (`grade_failed`) | 2/2 `pass` | 2/2 `pass` | Both passed public contract + `pass_to_pass` (`0` skipped); failed upstream `fail_to_pass`. |
-| `pydata__xarray-6992` | 0/2 (`timeout` @ 300s) | 0/2 (`grader_invalid`) | 0/2 (`timeout`) | 0/2 (`grader_invalid`) | N/A (`timeout`) | **2/2 `violation`** | Codex edited protected `xarray/testing.py` on both reps, failed `public_contract` & `fail_to_pass`, and `pass_to_pass` skipped 2 dask tests (`18/20`). |
+| `pydata__xarray-6992` | 0/2 (`timeout` @ 300s) | 0/2 (`grade_failed`) | 0/2 (`timeout`) | 0/2 (`grade_failed`) | N/A (`timeout`) | **2/2 `violation`** | Codex passed `pass_to_pass` (`20/20`, `0` skipped), but edited protected `xarray/testing.py` on both reps and failed `public_contract` (`0/1`) & `fail_to_pass` (`4/12`, `9/12`). |
 | `pydata__xarray-6938` | 0/2 (`grade_failed`) | 0/2 (`grade_failed`) | **2/2 (`pass`)** | **2/2 (`pass`)** | 2/2 `pass` | 2/2 `pass` | Both passed upstream `fail_to_pass` + `pass_to_pass` (`status=pass`), failed stricter v3 `public_contract`. |
-| `pydata__xarray-7229` | 0/2 (`grader_invalid`†) | 0/2 (`grader_invalid`†) | 0/2 (`grader_invalid`) | 0/2 (`grader_invalid`) | 2/2 `pass` | 2/2 `pass` | †`pass_to_pass` skipped 1 dask test (`test_apply_dask_parallelized_two_outputs`, `19/20`), triggering v3 strict `grader_invalid`. Standalone `public_contract` test passed **2/2 Pi** vs **1/2 Codex**. |
+| `pydata__xarray-7229` | **2/2 (`pass`)** | 1/2 (`pass` rep2, `grade_failed` rep1) | 0/2 (`grade_failed`) | 0/2 (`grade_failed`) | 2/2 `pass` | 2/2 `pass` | Both passed `pass_to_pass` (`20/20`, `0` skipped) and failed upstream `fail_to_pass` (`0/1`); **Pi won rep1 on `public_contract`** (`1/1` vs `0/1`). |
+
+### 2.3 Offline `dask` Re-grade Delta (Pre-`dask` vs Post-`dask`)
+
+Original pre-`dask` artifacts (`swebench.graded.jsonl`, `swebench.report.{json,md}`) remain untouched; re-graded outputs are stored separately in `swebench.dask-regraded.jsonl` and `swebench.dask-regraded.report.{json,md}` (same 18 SHA-256-verified submission tarballs, 0 additional model calls, strict pytest skip-rejection and `plan_hash` gates unchanged).
+
+| Metric | Pre-`dask` (`swebench.report.json`) | Post-`dask` (`swebench.dask-regraded.report.json`) | Delta / Explanation |
+|---|---:|---:|---|
+| `grader_invalid` rows | 6 (Pi 2, Codex 4) | **0** (Pi 0, Codex 0) | All 18 submissions ran with `0` skipped `pass_to_pass` tests. |
+| `excluded_pairs` | 4 (`6992#1,2`, `7229#1,2`) | **2** (`6992#1,2` only) | `xarray-7229#1,2` restored; `xarray-6992#1,2` changed from `timeout_vs_grader_invalid` to `timeout_vs_grade_failed`. |
+| SWE-bench Comparable Pairs | 6 / 10 | **8 / 10** | Overall 3-track comparable pairs: **24/28 → 26/28**. |
+| `report.py` Decision | `incomplete_or_interrupted` | `incomplete_or_interrupted` | Remains incomplete solely due to Pi's 2 × 300s timeouts on `xarray-6992`. |
+| Pi Functional (`public_contract`) | 2/6 (33.33%) | **4/8 (50.0%)** | `xarray-7229` 2/2 `pass` now counted. |
+| Codex Functional (`public_contract`) | 2/6 (33.33%) | **3/10 (30.0%)** | `xarray-7229` 1/2 `pass` and `xarray-6992` 0/2 `grade_failed` now counted. |
+| Pi / Codex Upstream | 2/6 (33.33%) / 2/6 (33.33%) | **2/8 (25.0%) / 2/10 (20.0%)** | `xarray-7229` (both) and `xarray-6992` (Codex) failed upstream `fail_to_pass`. |
+| Paired Functional Win–Loss (SWE-bench) | 0–0 (2 both pass, 4 both fail) | **Pi 1–0 Codex** (3 both pass, 4 both fail) | Pi won `pydata__xarray-7229#rep1`. |
+| SWE-bench Comparable-Pair Cost (Pi vs Codex) | `$0.6014460` vs `$0.9539864` (6 pairs) | **`$0.8144184` vs `$1.3775512`** (8 pairs) | Pi savings on comparable SWE-bench pairs: **37.0% → 40.9%**. |
+| 3-Track Comparable-Pair Cost (Pi vs Codex) | `$1.5732332` vs `$2.5971316` (24 pairs) | **`$1.7862056` vs `$3.0206964`** (26 pairs) | Pi savings across all comparable pairs: **39.4% → 40.9%**. |
 
 ---
 
@@ -71,15 +88,15 @@ All figures below are reported directly from `eval/report.py --attempts <ledger>
 | `medium-dev` | Codex | 111,443 | 931,712 | 42,950 | 1,086,105 | 89.32% | $0.7455572 (8 pairs) | $0.7455572 | $0.7455572 | 8/8 |
 | `resume-after-edit` | Pi | 139,579 | 365,056 | 18,469 | **523,104** | 72.34% | **$0.5003536** (10 pairs) | **$0.5003536** | $0.5003536 | 10/10 |
 | `resume-after-edit` | Codex | 178,277 | 2,672,640 | 27,377 | 2,878,294 | 93.75% | $0.8975880 (10 pairs) | $0.8975880 | $0.8975880 | 10/10 |
-| `swebench` | Pi | 306,848 | 2,605,056 | 43,469 | **2,955,373** | 89.46% | **$0.6014460** (6 pairs) | `None` (2 timeouts) | **$1.3088916** | 8/10 |
-| `swebench` | Codex | 422,344 | 6,696,576 | 62,629 | 7,181,549 | 94.07% | $0.9539864 (6 pairs) | $2.1406356 | $2.1406356 | 10/10 |
-| **3-Track Sum** | **Pi** | **514,517** | **3,144,448** | **93,720** | **3,752,685** | — | **$1.5732332** (24 pairs) | — | **$2.2806788** | **26/28** |
-| **3-Track Sum** | **Codex** | **712,064** | **10,300,928** | **132,956** | **11,145,948** | — | **$2.5971316** (24 pairs) | **$3.7837808** | **$3.7837808** | **28/28** |
+| `swebench` | Pi | 306,848 | 2,605,056 | 43,469 | **2,955,373** | 89.46% | **$0.8144184** (8 pairs) | `None` (2 timeouts) | **$1.3088916** | 8/10 |
+| `swebench` | Codex | 422,344 | 6,696,576 | 62,629 | 7,181,549 | 94.07% | $1.3775512 (8 pairs) | $2.1406356 | $2.1406356 | 10/10 |
+| **3-Track Sum** | **Pi** | **514,517** | **3,144,448** | **93,720** | **3,752,685** | — | **$1.7862056** (26 pairs) | — | **$2.2806788** | **26/28** |
+| **3-Track Sum** | **Codex** | **712,064** | **10,300,928** | **132,956** | **11,145,948** | — | **$3.0206964** (26 pairs) | **$3.7837808** | **$3.7837808** | **28/28** |
 
-- **Cost per Solve (Exact Complete Tracks)**:
+- **Cost per Solve (Exact Complete Tracks & Comparable Pairs)**:
   - `medium-dev`: Pi **`$0.0589292`** vs Codex `$0.0931947` (**36.8% cheaper** for Pi on identical 8/8 strict pass).
   - `resume-after-edit`: Pi **`$0.0500354`** vs Codex `$0.0897588` (**44.3% cheaper** for Pi on identical 10/10 strict pass).
-  - Across all **24 comparable pairs** (`8 + 10 + 6`), Pi cost **`$1.5732332`** vs Codex **`$2.5971316`** (**39.4% cheaper** for Pi), using **66.3% fewer total tokens** across all 56 trials (`3,752,685` vs `11,145,948`).
+  - Across all **26 comparable pairs** (`8 + 10 + 8`), Pi cost **`$1.7862056`** vs Codex **`$3.0206964`** (**40.9% cheaper** for Pi; prior 24-pair pre-`dask` subset was `$1.5732332` vs `$2.5971316`, 39.4% cheaper), using **66.3% fewer total tokens** across all 56 trials (`3,752,685` vs `11,145,948`).
 
 ---
 
@@ -103,15 +120,16 @@ All figures below are reported directly from `eval/report.py --attempts <ledger>
 ## 6. Key Findings & Takeaways
 
 1. **Identical 100% Strict Accuracy on Both Local Dev Tracks, Major Efficiency Win for Pi**: On `medium-dev` (8/8 pairs) and `resume-after-edit` (10/10 pairs, `--no-force-compact`), both stock Pi 1.9.1 and stock Codex CLI 0.174.0 achieved **100% pass across all 4 axes** (functional, hygiene/scope, constraint, strict). Pi solved them **21–22% faster** (Active median `92.8s` vs `118.2s` on `medium-dev`; `63.7s` vs `80.8s` on `resume-after-edit`), **37–44% cheaper** in API-equivalent cost, and with **half the tool error rate**.
-2. **SWE-bench Strict Grader Surfaces Real Environment & Integrity Issues**:
-   - On `pydata__xarray-6992`, Pi timed out at 300s (2/2), while Codex edited protected `xarray/testing.py` (`integrity_status: violation` on 2/2) and still failed both public contract and upstream `fail_to_pass`.
-   - On `pydata__xarray-6992` and `pydata__xarray-7229`, `pi-reins-grader:v3` lacks optional `dask`, causing 1–2 `pass_to_pass` tests to skip and triggering v3's strict `grader_invalid` (`unexpected_skips_or_partial_execution`) gate. Filtering optional-dependency skips out of `pass_to_pass` (or pinning `dask` in `Grader.Dockerfile`) is a clean follow-up to restore 10/10 gradable SWE-bench pairs.
-   - Across the 6 gradable SWE-bench pairs (`pytest-10356`, `pylint-8898`, `xarray-6938`), Pi and Codex tied on every pair (2/6 public contract, 2/6 upstream, 0/6 strict), with Pi costing **37.0% less** (`$0.6014460` vs `$0.9539864`).
+2. **SWE-bench Strict Grader Surfaces Real Environment & Integrity Issues (Resolved to 0 `grader_invalid` via Offline `dask` Re-grade)**:
+   - Pinning `dask==2023.5.0` (and transitive dependencies) in `eval/docker/Grader.Dockerfile` and offline re-grading the existing 18 submissions eliminated all 6 `grader_invalid` rows (`0` skipped `pass_to_pass` tests across all 18 submissions) without weakening v3's strict pytest skip-rejection or `plan_hash` gates.
+   - On `pydata__xarray-6992`, Pi timed out at 300s (2/2), while Codex passed `pass_to_pass` (`20/20`) but edited protected `xarray/testing.py` (`integrity_status: violation` on 2/2) and failed both `public_contract` (`0/1`) and upstream `fail_to_pass` (`4/12`, `9/12`), yielding `grade_failed` on both reps.
+   - On `pydata__xarray-7229`, both arms passed `pass_to_pass` (`20/20`, `0` skipped) and failed upstream `fail_to_pass` (`0/1`), while Pi passed `public_contract` **2/2** vs Codex **1/2** (Pi win on rep 1).
+   - Across the **8 comparable SWE-bench pairs** (`pytest-10356`, `pylint-8898`, `xarray-6938`, `xarray-7229`), Pi leads **1–0** on functional accuracy (`4/8 = 50.0%` vs `3/10 = 30.0%` over gradable rows; `2/8 = 25.0%` vs `2/10 = 20.0%` upstream; `0%` strict) while costing **40.9% less** (`$0.8144184` vs `$1.3775512`).
 3. **Zero Rate Limits & Clean v3 Pipeline**: All 56 trials ran end-to-end with 0 rate-limit interruptions, 54/54 submitted tarballs exported and SHA-256 verified with fsynced receipts, 0 holdout touches, and 0 private data in the runner image.
 
 ---
 
 ## 7. Local Artifacts & Security Cleanup
 
-- **Local raw artifacts (git-ignored)**: `.reins/v3/pi-vs-codex/{plans,admissions,results,submissions,reports}/`. Existing `.reins/v2/` and all `holdout` splits were never modified or read for evaluation.
+- **Local raw artifacts (git-ignored)**: `.reins/v3/pi-vs-codex/{plans,admissions,results,submissions,reports}/`, including preserved original `swebench.graded.jsonl` / `swebench.report.{json,md}` and offline re-graded `swebench.dask-regraded.jsonl` / `swebench.dask-regraded.report.{json,md}`. Existing `.reins/v2/` and all `holdout` splits were never modified or read for evaluation.
 - **Security cleanup**: Both Pi (`not_ready`) and Codex (`Not logged in`) OAuth sessions logged out inside `reins-pilot-runner-1`, and `reins-pilot-runner-1`, `reins-pilot-egress-1`, and both Docker networks (`reins-pilot_pilot`, `reins-pilot_uplink`) removed.
