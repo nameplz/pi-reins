@@ -47,14 +47,14 @@ Implemented the full **P0 → P1 → P2** v3 benchmark overhaul (`/tmp/astra-v3-
 ## 2. Astra 3rd-Review Blocking Fixes (4 Targeted Fixes)
 
 1. **Public Runner → Submission Tar + Turn Evidence → Unauthenticated `local_grade.py` Pipeline (#4, #5, #12, #27)**:
-   - Added `grade_mode="external_local"` as the default for public local suites (`medium-dev`, `resume-after-edit`), pinned `local_grade.py` in `GRADER_BUNDLE_FILES` and `private_manifest_sha256` in `PLAN_HASH_FIELDS`.
+   - `PUBLIC_SUITES` contains exactly two suites, `medium-dev` and `resume-after-edit`. Both default to `grade_mode="external_local"` and ship in the public runner. `maintenance` defaults to inline grading. `GRADER_BUNDLE_FILES` includes `local_grade.py`, and `PLAN_HASH_FIELDS` includes `private_manifest_sha256`.
    - `eval/run.py` (`run_one`) and `eval/stateful_trial.py` (`run_stateful_trial`) pack submission tarballs (+ `phase_status` turn evidence) with `status="submitted"`, `strict_status="ungradable"` when `submission_dir` is set; inline calls missing required private `grade` or `functional_grade`/`constraint_grade` fail pre-flight in `run.py` or return explicit `grader_invalid` (never `pass` or `invalid_jsonl`).
    - `eval/local_grade.py` verifies `--plan`, `grader` role bundle (including `local_grade.py`), `private_manifest_sha256`, slot identity, and tar SHA-256 before running hidden grading in an isolated ScoringCopy.
 2. **Resume, Attempt Ledger, Merge, Batch Grading & Report Integrity (#6, #10, #11, #13, #26, #29)**:
    - `eval/run.py` (`load_resumable_state`) defaults `fail_on_corrupt_tar=True` for all tar-backed statuses (`submitted`, `grader_invalid`, `grader_timeout`) so corrupt tars abort before any model call unless `--quarantine-corrupt` is explicitly passed; valid tars are preserved for re-grading.
    - `eval/merge_runs.py` excludes `*.attempts.jsonl` from `--parts <dir>` shard expansion and requires full attempt ledger coverage for `complete=True`.
    - `eval/report.py` enforces `executed_slots`, requires non-empty slot-matched attempt ledgers for v3 `head_to_head_comparison_complete`, and defaults `allow_legacy=False, allow_legacy_promotion=False`.
-   - `eval/grade_external_batch.py` re-grades rows where `public_contract_status` or `upstream_status` is `grader_invalid`/`grader_timeout` (even when top-level `status == 'pass'`) and forwards `scope_status`.
+   - `eval/grade_external_batch.py` and `eval/external_grade.py` re-grade rows where `public_contract_status` or `upstream_status` is `grader_invalid`/`grader_timeout` even when the top-level status is `pass`. The batch forwards `scope_status`.
 3. **Same-File Export Protection & Receipt Path Guard (#14)**:
    - `eval/export_submission.py` preserves unique files (`source_cleaned=False`) when `src_tar` and destination resolve to the same file even with `remove_source=True`, and rejects `receipt_path` colliding with `src_tar` or destination tar.
 4. **Unexpected `xfail`/`xpass` Rejection (#9)**:

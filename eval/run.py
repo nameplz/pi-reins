@@ -39,10 +39,14 @@ PUBLIC_SUITES = {
 }
 STATEFUL_SUITES = ('stateful', 'resume-after-edit')
 PLAN_HASH_KEYS = plan_mod.LEGACY_V2_PLAN_HASH_KEYS
-VALID_RESUMABLE_STATUSES = ('pass', 'grade_failed', 'scope_violation', 'submitted', 'timeout', 'ungradable')
+SUBMISSION_RESUME_STATUSES = ('submitted', 'grader_invalid', 'grader_timeout')
+VALID_RESUMABLE_STATUSES = (
+    'pass', 'grade_failed', 'partial_fix', 'scope_violation', 'timeout', 'ungradable',
+    *SUBMISSION_RESUME_STATUSES,
+)
 ALLOWED_PRIOR_STATUSES = set(VALID_RESUMABLE_STATUSES) | {
     'rate_limited', 'pi_failed', 'codex_failed', 'invalid_jsonl', 'output_limit',
-    'submission_invalid', 'pack_enospc', 'session_mismatch', 'grader_invalid', 'grader_timeout',
+    'submission_invalid', 'pack_enospc', 'session_mismatch',
     'interrupted', 'terminated', 'fixture_invalid', 'compaction_failed',
 }
 REQUIRED_ADMISSION_GATES = (
@@ -160,9 +164,9 @@ def load_resumable_state(resume_path, expected_header, scheduled, *, submission_
         status = row.get('status')
         if status not in ALLOWED_PRIOR_STATUSES:
             raise ValueError(f'unknown status {status!r} in resume file line {line_no}')
-        if status not in VALID_RESUMABLE_STATUSES and status not in ('grader_invalid', 'grader_timeout'):
+        if status not in VALID_RESUMABLE_STATUSES:
             continue
-        if status in ('submitted', 'grader_invalid', 'grader_timeout') and submission_dir is not None:
+        if status in SUBMISSION_RESUME_STATUSES and submission_dir is not None:
             sub_dir = Path(submission_dir)
             if sub_dir.is_symlink() or not sub_dir.is_dir():
                 raise ValueError(f'submission_dir is invalid or a symlink: {sub_dir}')
@@ -193,6 +197,44 @@ def load_resumable_state(resume_path, expected_header, scheduled, *, submission_
         else:
             remaining.append((task, arm, repetition))
     return preserved, remaining
+
+
+def reconcile_resume_with_ledger(
+    preserved_rows, to_run, slot_index_map, prior_attempts_by_slot, *, submission_dir=None,
+):
+    """Restore durable result rows and check tar ownership before scheduling model calls."""
+    preserved = list(preserved_rows)
+    remaining = []
+    for task, arm, repetition in to_run:
+        slot = (task['id'], arm, repetition)
+        s_idx = slot_index_map[slot]
+        attempts = sorted(prior_attempts_by_slot.get(s_idx, []), key=lambda rec: rec['attempt'])
+        latest = attempts[-1] if attempts else None
+        if latest and latest['status'] in VALID_RESUMABLE_STATUSES:
+            snapshot = latest.get('result_row')
+            if not isinstance(snapshot, dict):
+                raise ValueError(f'unrecoverable prior terminal attempt for slot {s_idx}: missing result_row')
+            for field in ('slot_index', 'task', 'arm', 'repetition', 'status'):
+                if type(snapshot.get(field)) is not type(latest[field]) or snapshot[field] != latest[field]:
+                    raise ValueError(f'ledger result_row {field} mismatch for slot {s_idx}')
+            if latest['status'] in SUBMISSION_RESUME_STATUSES or snapshot.get('submission') is not None:
+                if submission_dir is None:
+                    raise ValueError(f'missing submission directory for prior ledger attempt in slot {s_idx}')
+                for field in ('submission', 'submission_sha256'):
+                    if snapshot.get(field) != latest.get(field):
+                        raise ValueError(f'ledger result_row {field} mismatch for slot {s_idx}')
+                plan_mod.validate_submission_file(snapshot, submission_dir)
+            preserved.append({**snapshot, **telemetry.summarize_attempts(attempts)})
+            continue
+
+        if submission_dir is not None:
+            tar = submission_dir / plan_mod.expected_submission_filename(task['id'], repetition, arm)
+            if tar.exists() or tar.is_symlink():
+                raise ValueError(f'unowned existing submission tar {tar} for slot {s_idx}')
+        remaining.append((task, arm, repetition))
+    return preserved, remaining
+
+
 PROJECT_COMMIT = '841aee6e81943ba110c7f26b4b4171d324104a1ca209aff8cf09e6a19e9b20b5'
 TEMPLATE = ROOT / 'prompts/reins-verify.md'
 PINNED_PROJECT_SUITES = ('project', 'project-long', 'recovery')
@@ -1206,7 +1248,18 @@ def main():
             except (OSError, ValueError, TypeError) as err:
                 parser.error(f'cannot load --resume-attempts {args.resume_attempts}: {err}')
 
+        try:
+            preserved_rows, to_run = reconcile_resume_with_ledger(
+                preserved_rows, to_run, slot_index_map, prior_attempts_by_slot,
+                submission_dir=args.submission_dir if requires_submission_dir else None,
+            )
+        except (OSError, ValueError, KeyError, TypeError) as err:
+            parser.error(f'cannot reconcile resume/ledger state: {err}')
+
         with args.output.open('x', encoding='utf-8') as report:
+            if args.resume_attempts is not None:
+                ledger.copy_prior_to_output(args.resume_attempts)
+
             def emit(row):
                 print(json.dumps(row, allow_nan=False), file=report, flush=True)
             emit(header)
@@ -1266,6 +1319,8 @@ def main():
                             (row.get('metrics') or {}).get('retry_after_seconds') or 0,
                         ))
                     m = row.get('metrics') or {}
+                    if attempts and not will_retry:
+                        row['rate_limit_retries'] = attempts
                     rec = ledger.record(
                         slot_index=s_idx,
                         task=task['id'],
@@ -1283,6 +1338,7 @@ def main():
                         observed_tokens=m.get('observed_tokens'),
                         assistant_reported_tokens=m.get('assistant_reported_tokens'),
                         turns_completed=m.get('turns_completed'),
+                        result_row=(None if will_retry else row),
                     )
                     slot_attempts.append(rec)
                     if will_retry:
@@ -1290,8 +1346,6 @@ def main():
                         print(f'{task["id"]} rep={repetition} {arm}: rate_limited (retry {attempts}/{args.retry_rate_limit} after {wait_s}s)', flush=True)
                         time.sleep(wait_s)
                         continue
-                    if attempts:
-                        row['rate_limit_retries'] = attempts
                     row.update(telemetry.summarize_attempts(slot_attempts))
                     break
                 emit(row)

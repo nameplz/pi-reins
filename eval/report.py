@@ -14,6 +14,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import plan as plan_mod
+import telemetry
 
 ARMS = ('stock', 'template')
 V2_SUITES = ('swebench', 'tbench', 'stateful', 'resume-after-edit', 'medium-dev')
@@ -457,15 +458,11 @@ def report(
             if ledger_complete:
                 for row in runs:
                     s_idx = row['slot_index']
-                    slot_recs = sorted(attempts_by_slot.get(s_idx, []), key=lambda r: r['attempt'])
+                    slot_recs = attempts_by_slot.get(s_idx, [])
                     if not slot_recs:
                         ledger_complete = False
-                        break
-                    att_count = row.get('attempt_count')
-                    if att_count is not None and att_count != len(slot_recs):
-                        raise ValueError(
-                            f'attempt_count mismatch for slot {s_idx}: row={att_count}, ledger={len(slot_recs)}'
-                        )
+                        continue
+                    telemetry.validate_attempt_row_compatibility(s_idx, row, slot_recs)
         attempt_summary = {
             'total_attempts': len(attempts),
             'statuses': dict(Counter(a.get('status') for a in attempts)),

@@ -527,6 +527,255 @@ class Review3ReentryTests(unittest.TestCase):
             self.assertEqual(out_row['public_contract_status'], 'pass')
             self.assertEqual(out_row['scope_status'], 'pass')
 
+    def test_crash_after_ledger_fsync_recovers_pre_and_post_export_with_zero_duplicate_calls(self):
+        """#11/#13 (Review 4 #1): os._exit(77) right after AttemptLedger.record fsync recovers in pre/post-export resume with 0 duplicate calls."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agent = root / 'agent'
+            agent.mkdir()
+            (agent / 'auth.json').write_text('{}', encoding='utf-8')
+            call_log = root / 'calls.log'
+            fake_pi = root / 'fake-pi'
+            _write_fake_pi_for_files(fake_pi, [{}], call_log)
+
+            plan_path = root / 'plan.json'
+            subprocess.run([
+                sys.executable, str(ROOT / 'eval/run.py'),
+                '--model', 'openai-codex/gpt-6.2-sol', '--thinking', 'medium',
+                '--suite', 'medium-dev', '--split', 'dev', '--repeats', '1',
+                '--stock-only', '--seconds', '30', '--plan-only', '--plan-out', str(plan_path),
+            ], check=True)
+            plan_obj = plan_mod.load_plan(plan_path)
+            adm_path = root / 'adm.json'
+            adm_path.write_text(json.dumps({
+                'type': 'admission_receipt', 'admission_schema': 1, 'admitted': True,
+                'holdout_touched': False, 'live_model_calls': 0,
+                'plan_hash': plan_obj['plan_hash'],
+                'runner_bundle_sha256': plan_obj['runner_bundle_sha256'],
+                'grader_bundle_sha256': plan_obj['grader_sha256'],
+                'gates': {g: {'passed': True, 'details': {'ok': True}} for g in run_mod.REQUIRED_ADMISSION_GATES},
+            }), encoding='utf-8')
+
+            orig_subs = root / 'orig_subs'
+            orig_subs.mkdir()
+            crashed_out = root / 'crashed.jsonl'
+            crashed_att = root / 'crashed.jsonl.attempts.jsonl'
+
+            crash_wrapper = f"""
+import os
+import sys
+sys.path.insert(0, {str(ROOT / 'eval')!r})
+import telemetry
+import run
+
+record = telemetry.AttemptLedger.record
+
+def crash_after_fsync(self, *args, **kwargs):
+    record(self, *args, **kwargs)
+    os._exit(77)
+
+telemetry.AttemptLedger.record = crash_after_fsync
+run.main()
+"""
+            run_args = [
+                '--plan', str(plan_path), '--admission', str(adm_path),
+                '--agent-dir', str(agent), '--pi', str(fake_pi), '--slot-index', '0',
+                '--confirm-isolated-and-authorized',
+            ]
+            cp = subprocess.run([
+                sys.executable, '-c', crash_wrapper, *run_args,
+                '--submission-dir', str(orig_subs), '--output', str(crashed_out),
+            ], check=False)
+            self.assertEqual(cp.returncode, 77)
+            self.assertEqual(len(crashed_out.read_text(encoding='utf-8').splitlines()), 1)
+            self.assertEqual(len(crashed_att.read_text(encoding='utf-8').splitlines()), 1)
+            self.assertEqual(len(call_log.read_text(encoding='utf-8').splitlines()), 1)
+
+            prior_attempt = json.loads(crashed_att.read_text(encoding='utf-8'))
+            snapshot = prior_attempt['result_row']
+            self.assertEqual(snapshot['status'], 'submitted')
+            sub_name = snapshot['submission']
+            sub_sha = snapshot['submission_sha256']
+            self.assertEqual(prior_attempt['submission'], sub_name)
+            self.assertEqual(prior_attempt['submission_sha256'], sub_sha)
+
+            def resume(directory, output, ledger=crashed_att):
+                args = [
+                    sys.executable, str(ROOT / 'eval/run.py'), *run_args,
+                    '--submission-dir', str(directory), '--resume', str(crashed_out),
+                    '--output', str(root / output),
+                ]
+                if ledger is not None:
+                    args.extend(['--resume-attempts', str(ledger)])
+                return subprocess.run(args, capture_output=True, text=True)
+
+            expected = {**snapshot, **telemetry.summarize_attempts([prior_attempt])}
+            resumed = resume(orig_subs, 'pre-export.jsonl')
+            self.assertEqual(resumed.returncode, 0, resumed.stderr)
+            self.assertEqual(len(call_log.read_text(encoding='utf-8').splitlines()), 1)
+            pre_rows = (root / 'pre-export.jsonl').read_text(encoding='utf-8').splitlines()[1:]
+            self.assertEqual([json.loads(line) for line in pre_rows], [expected])
+
+            host_subs = root / 'host_subs'
+            host_subs.mkdir()
+            export_submission.export_local_submission(
+                orig_subs / sub_name, host_subs,
+                expected_sha256=sub_sha, task=snapshot['task'],
+                repetition=snapshot['repetition'], arm=snapshot['arm'],
+                plan_hash=plan_obj['plan_hash'], slot_index=0,
+                receipt_path=root / 'export_receipt.json', remove_source=True,
+            )
+            self.assertFalse((orig_subs / sub_name).exists())
+            resumed = resume(host_subs, 'post-export.jsonl')
+            self.assertEqual(resumed.returncode, 0, resumed.stderr)
+            self.assertEqual(len(call_log.read_text(encoding='utf-8').splitlines()), 1)
+            post_rows = (root / 'post-export.jsonl').read_text(encoding='utf-8').splitlines()[1:]
+            self.assertEqual([json.loads(line) for line in post_rows], [expected])
+
+            unowned = resume(host_subs, 'unowned.jsonl', ledger=None)
+            self.assertEqual(unowned.returncode, 2, unowned.stderr)
+            self.assertIn('unowned existing submission tar', unowned.stderr)
+
+            legacy_attempt = dict(prior_attempt)
+            del legacy_attempt['result_row']
+            legacy_ledger = root / 'legacy.attempts.jsonl'
+            legacy_ledger.write_text(json.dumps(legacy_attempt) + '\n', encoding='utf-8')
+            unrecoverable = resume(host_subs, 'unrecoverable.jsonl', ledger=legacy_ledger)
+            self.assertEqual(unrecoverable.returncode, 2, unrecoverable.stderr)
+            self.assertIn('missing result_row', unrecoverable.stderr)
+
+            missing = resume(orig_subs, 'missing.jsonl')
+            self.assertEqual(missing.returncode, 2, missing.stderr)
+            self.assertIn('submission file missing', missing.stderr)
+
+            with (host_subs / sub_name).open('ab') as tar:
+                tar.write(b'broken')
+            corrupt = resume(host_subs, 'corrupt.jsonl')
+            self.assertEqual(corrupt.returncode, 2, corrupt.stderr)
+            self.assertIn('submission SHA-256 mismatch', corrupt.stderr)
+            self.assertFalse((root / 'corrupt.jsonl').exists())
+            self.assertFalse((root / 'corrupt.jsonl.attempts.jsonl').exists())
+            self.assertEqual(len(call_log.read_text(encoding='utf-8').splitlines()), 1)
+
+    def test_rate_limited_ledger_with_pass_row_rejected_by_merge_and_report(self):
+        """#6/#11 (Review 4 #2): rate_limited attempt in ledger with status=pass final row must be rejected."""
+        synth_tasks = [{'id': 'swe-1', 'prompt': 'Fix', 'editable': ['a.py'], 'files': {'a.py': 'x=1\n'}}]
+        plan_obj = plan_mod.build_plan(
+            pi_version=run_mod.VERSION, codex_version='codex-cli 0.174.0',
+            model='openai-codex/gpt-6.2-sol', thinking='medium',
+            suite='swebench', split='dev', repeats=1, seconds_per_invocation=60,
+            trial_seconds=None, retry_rate_limit=0, rate_limit_wait=60,
+            arms=['stock', 'codex'], force_compact=None, tasks=synth_tasks,
+            fixtures_sha256='a' * 64, template_sha256='b' * 64, candidate_sha256=None,
+            scope_policy_sha256='c' * 64, eval_dir=ROOT / 'eval', grade_mode='separate', candidate='codex',
+        )
+        rows = [
+            {
+                'slot_index': s['slot_index'], 'task': s['task'], 'arm': s['arm'], 'repetition': s['repetition'],
+                'status': 'pass', 'public_contract_status': 'pass', 'upstream_status': 'pass',
+                'strict_status': 'pass', 'pi_seconds': 5.0, 'attempt_count': 1, 'selected_attempt': 1,
+                'metrics': {'assistant_reported_tokens': {'input': 10, 'output': 5, 'cacheRead': 0, 'cacheWrite': 0, 'totalTokens': 15}},
+            }
+            for s in plan_obj['schedule']
+        ]
+        bad_attempts = [
+            {
+                'type': 'attempt', 'plan_hash': plan_obj['plan_hash'],
+                'slot_index': s['slot_index'], 'task': s['task'], 'arm': s['arm'], 'repetition': s['repetition'],
+                'attempt': 1, 'status': 'rate_limited',
+            }
+            for s in plan_obj['schedule']
+        ]
+        good_attempts = [dict(a, status='submitted') for a in bad_attempts]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shard = root / 'shard.jsonl'
+            shard.write_text('\n'.join(json.dumps(x) for x in [plan_obj, *rows]) + '\n', encoding='utf-8')
+            bad_att_path = root / 'bad.attempts.jsonl'
+            bad_att_path.write_text('\n'.join(json.dumps(x) for x in bad_attempts) + '\n', encoding='utf-8')
+            good_att_path = root / 'good.attempts.jsonl'
+            good_att_path.write_text('\n'.join(json.dumps(x) for x in good_attempts) + '\n', encoding='utf-8')
+
+            with self.assertRaisesRegex(ValueError, "status='rate_limited'.*status='pass'"):
+                merge_runs.merge_runs(plan_obj, [shard], root / 'm_bad.jsonl', attempts_paths=[bad_att_path])
+            with self.assertRaisesRegex(ValueError, "status='rate_limited'.*status='pass'"):
+                report_mod.report([plan_obj, *rows], attempts=bad_attempts)
+
+            # Valid submitted -> pass transition succeeds in both merge_runs and report
+            ok_merge = merge_runs.merge_runs(plan_obj, [shard], root / 'm_ok.jsonl', attempts_paths=[good_att_path])
+            self.assertTrue(ok_merge['complete'])
+            ok_rep = report_mod.report([plan_obj, *rows], attempts=good_attempts)
+            self.assertEqual(ok_rep['decision'], 'head_to_head_comparison_complete')
+
+    @unittest.skipUnless(os.environ.get('REINS_TEST_DOCKER') == '1', 'set REINS_TEST_DOCKER=1 with pi-reins-grader:v3 available')
+    def test_real_external_grade_regrades_public_contract_grader_invalid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            archives = root / 'archives'
+            submissions = root / 'submissions'
+            private = root / 'private'
+            source = root / 'source'
+            for directory in (archives, submissions, private, source):
+                directory.mkdir()
+            (source / 'test_example.py').write_text(
+                'def test_existing():\n    assert True\n\n'
+                'def test_fix():\n    assert True\n', encoding='utf-8',
+            )
+            archive_sha = external_trial.pack(source, archives / 't1.tar')
+            submission_sha = external_trial.pack(source, submissions / 't1-1-stock.tar')
+
+            tasks = [{
+                'id': 't1', 'split': 'dev', 'prompt': 'Fix', 'archive': 't1.tar',
+                'archive_sha256': archive_sha, 'source_commit': 'a' * 40,
+            }]
+            manifest = root / 'swebench.json'
+            manifest.write_text(json.dumps(tasks), encoding='utf-8')
+            (private / 't1.json').write_text(json.dumps({
+                'id': 't1', 'archive_sha256': archive_sha, 'test_patch': '', 'gold_files': [],
+                'fail_to_pass': ['test_example.py::test_fix'],
+                'pass_to_pass': ['test_example.py::test_existing'],
+                'public_contract_patch': (
+                    'diff --git a/test_public.py b/test_public.py\n'
+                    'new file mode 100644\n--- /dev/null\n+++ b/test_public.py\n'
+                    '@@ -0,0 +1,2 @@\n+def test_contract():\n+    assert True\n'
+                ),
+                'public_contract_tests': ['test_public.py::test_contract'],
+            }), encoding='utf-8')
+            header = plan_mod.build_plan(
+                pi_version=run_mod.VERSION, codex_version=None,
+                model='openai-codex/gpt-6.2-sol', thinking='medium',
+                suite='swebench', split='dev', repeats=1, seconds_per_invocation=30,
+                trial_seconds=None, retry_rate_limit=0, rate_limit_wait=60, arms=['stock'],
+                force_compact=None, tasks=tasks, fixtures_sha256=plan_mod.sha256_file(manifest),
+                template_sha256='b' * 64, candidate_sha256=None, scope_policy_sha256='c' * 64,
+                eval_dir=ROOT / 'eval', grade_mode='separate', stock_only=True,
+            )
+            row = {
+                **header['schedule'][0],
+                'status': 'pass', 'upstream_status': 'pass',
+                'public_contract_status': 'grader_invalid',
+                'public_contract_failure_category': 'prior_stale_error',
+                'submission': 't1-1-stock.tar', 'submission_sha256': submission_sha,
+            }
+            metrics = root / 'submitted.jsonl'
+            metrics.write_text(json.dumps(header) + '\n' + json.dumps(row) + '\n', encoding='utf-8')
+            output = root / 'graded.jsonl'
+            subprocess.run([
+                sys.executable, str(ROOT / 'eval/grade_external_batch.py'),
+                '--manifest', str(manifest), '--archives', str(archives), '--private', str(private),
+                '--submissions', str(submissions), '--metrics', str(metrics), '--output', str(output),
+                '--image', 'pi-reins-grader:v3',
+            ], check=True)
+            _, graded = map(json.loads, output.read_text(encoding='utf-8').splitlines())
+            self.assertEqual(graded['status'], 'pass', graded)
+            self.assertEqual(graded['upstream_status'], 'pass')
+            self.assertEqual(graded['public_contract_status'], 'pass')
+            self.assertIsNone(graded['public_contract_failure_category'])
+            self.assertEqual(graded['scope_status'], 'pass')
+            self.assertEqual(graded['strict_status'], 'pass')
+            self.assertEqual(graded['submission_sha256'], submission_sha)
+
 
 if __name__ == '__main__':
     unittest.main()

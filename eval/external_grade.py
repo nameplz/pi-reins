@@ -299,7 +299,13 @@ def main():
     for header in headers:
         print(json.dumps(header))
     for row in rows:
-        if not args.probe and row['status'] not in ('submitted', 'grader_invalid', 'grader_timeout'):
+        needs_grading = (
+            args.probe
+            or row.get('status') in ('submitted', 'grader_invalid', 'grader_timeout')
+            or row.get('public_contract_status') in ('grader_invalid', 'grader_timeout')
+            or row.get('upstream_status') in ('grader_invalid', 'grader_timeout')
+        )
+        if not needs_grading:
             print(json.dumps(row))
             continue
         if not args.probe and headers and headers[0].get('plan_schema') == plan_mod.PLAN_SCHEMA:

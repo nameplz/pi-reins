@@ -273,13 +273,15 @@ class AttemptLedger:
             nums = sorted(r['attempt'] for r in recs)
             if nums != list(range(1, len(nums) + 1)):
                 raise ValueError(f'non-contiguous attempts for slot {s_idx} in prior ledger')
+        return by_slot
+
+    def copy_prior_to_output(self, prior_path: Path) -> None:
         if self.path is not None and self.path.resolve() != Path(prior_path).resolve():
             with self.path.open('a', encoding='utf-8') as handle:
                 for rec in self._records:
                     handle.write(json.dumps(rec, allow_nan=False) + '\n')
                 handle.flush()
                 os.fsync(handle.fileno())
-        return by_slot
 
     def record(
         self,
@@ -300,6 +302,7 @@ class AttemptLedger:
         observed_tokens: dict[str, Any] | None = None,
         assistant_reported_tokens: dict[str, Any] | None = None,
         turns_completed: int | None = None,
+        result_row: dict[str, Any] | None = None,
         extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         entry: dict[str, Any] = {
@@ -323,6 +326,11 @@ class AttemptLedger:
             'turns_completed': turns_completed,
             'recorded_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
         }
+        if result_row is not None:
+            entry['result_row'] = dict(result_row)
+            for field in ('submission', 'submission_sha256'):
+                if field in result_row:
+                    entry[field] = result_row[field]
         if extra:
             entry.update(extra)
         self._records.append(entry)
@@ -357,6 +365,47 @@ def summarize_attempts(slot_attempts: list[dict[str, Any]]) -> dict[str, Any]:
         'total_attempt_wall_seconds': round(total_wall, 3),
         'total_retry_wait_seconds': round(total_wait, 3),
     }
+
+
+GRADED_TERMINAL_STATUSES = frozenset({
+    'pass', 'grade_failed', 'partial_fix', 'scope_violation', 'grader_invalid', 'grader_timeout',
+})
+
+
+def validate_attempt_row_compatibility(
+    slot_index: int,
+    row: dict[str, Any],
+    slot_attempts: list[dict[str, Any]],
+) -> None:
+    """Verify selected ledger attempt status is legally compatible with the final row status (#6, #11)."""
+    if not slot_attempts:
+        raise ValueError(f'missing attempt ledger records for slot {slot_index}')
+    slot_recs = sorted(slot_attempts, key=lambda r: r['attempt'])
+    att_count = row.get('attempt_count')
+    if att_count is not None and att_count != len(slot_recs):
+        raise ValueError(
+            f'attempt_count mismatch for slot {slot_index}: row={att_count}, ledger={len(slot_recs)}'
+        )
+    sel_num = row.get('selected_attempt')
+    if sel_num is not None:
+        if type(sel_num) is not int:
+            raise ValueError(f'invalid selected_attempt {sel_num!r} for slot {slot_index}')
+        selected = next((r for r in slot_recs if r['attempt'] == sel_num), None)
+        if selected is None:
+            raise ValueError(f'selected_attempt {sel_num} not found in ledger for slot {slot_index}')
+    else:
+        selected = slot_recs[-1]
+
+    att_status = selected.get('status')
+    row_status = row.get('status')
+    if row_status == att_status:
+        return
+    if att_status in ('submitted', 'grader_invalid', 'grader_timeout') and row_status in GRADED_TERMINAL_STATUSES:
+        return
+    raise ValueError(
+        f'incompatible ledger/row status transition for slot {slot_index}: '
+        f'selected attempt {selected.get("attempt")} has status={att_status!r}, row has status={row_status!r}'
+    )
 
 
 def is_nonneg_int(value: Any) -> bool:

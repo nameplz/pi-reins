@@ -10,6 +10,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import plan as plan_mod
+import telemetry
 
 
 def _expand_input_paths(input_paths: list[Path], *, exclude_attempts: bool = False) -> list[Path]:
@@ -130,21 +131,17 @@ def merge_runs(
         all_attempts.sort(key=lambda r: (r['slot_index'], r['attempt']))
         merged_attempts = len(all_attempts)
 
-    # For v3 complete runs, every merged slot must have matching ledger coverage (#11)
+    # For v3 complete runs, every merged slot must have matching ledger coverage & compatible status (#6, #11)
     ledger_complete = bool(attempts_paths) and bool(all_attempts)
     if ledger_complete:
         for s_idx, row in rows_by_slot.items():
-            slot_recs = sorted(attempts_by_slot.get(s_idx, []), key=lambda r: r['attempt'])
+            slot_recs = attempts_by_slot.get(s_idx, [])
             if not slot_recs:
                 ledger_complete = False
                 if not allow_incomplete:
                     raise ValueError(f'missing attempt ledger records for slot {s_idx}')
-                break
-            att_count = row.get('attempt_count')
-            if att_count is not None and att_count != len(slot_recs):
-                raise ValueError(
-                    f'attempt_count mismatch for slot {s_idx}: row={att_count}, ledger={len(slot_recs)}'
-                )
+                continue
+            telemetry.validate_attempt_row_compatibility(s_idx, row, slot_recs)
     elif not allow_incomplete:
         raise ValueError('v3 complete merge requires --attempts ledger files covering all slots (or pass --allow-incomplete)')
 
