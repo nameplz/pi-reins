@@ -504,6 +504,13 @@ def _default_run_cmd(argv: list[str], cwd: Path, env: dict[str, str], seconds: i
 def run_python_check(script, directory, env, seconds, executor, *, editable, exports=(), required_marker=None):
     """Run a trusted probe and return its verdict without exporting check output."""
     marker = secrets.token_hex(16)
+    marker_fields = ()
+    if required_marker is not None:
+        body, _, trailer = script.rstrip().rpartition('\n')
+        if trailer in (f'print({required_marker!r})', f'print("{required_marker}")'):
+            # Move the trusted fixture trailer to the verdict record. Ignore marker text in submission output.
+            script = body + '\n'
+            marker_fields = (required_marker,)
     wrapped = f"""
 def _reins_check():
     import os
@@ -539,7 +546,7 @@ def _reins_check():
         verdict = "fail" if failed else "invalid"
         print("\\n" + {marker!r}, verdict, type(error).__name__, file=report, flush=True)
         sys.exit(1)
-    print("\\n" + {marker!r}, "pass", file=report, flush=True)
+    print("\\n" + {marker!r}, "pass", *{marker_fields!r}, file=report, flush=True)
 
 _reins_check()
 """
@@ -549,14 +556,18 @@ _reins_check()
         outcome, code, out = 'launch_error', None, b''
     lines = out.decode('utf-8', errors='replace').splitlines()
     records = [line.split() for line in lines if line.startswith(marker + ' ')]
+    expected_pass = [marker, 'pass'] if required_marker is None else [marker, 'pass', required_marker]
     error_type = None
     # An abrupt exit, or a source NUL that Python rejects without a file location, can leave no attributable failure.
     status = 'grader_timeout' if outcome == 'timeout' else 'grader_invalid'
-    if outcome == 'exited' and len(records) == 1:
+    # CPython can exit 120 when shutdown cannot flush a stream after writing the verdict.
+    if outcome == 'exited' and code in (0, 1, 120) and len(records) == 1:
         record = records[0]
-        if code == 0 and record == [marker, 'pass']:
-            status = 'pass' if required_marker is None or required_marker in lines else 'fail'
-        elif code == 1 and len(record) == 3 and record[1] in ('fail', 'invalid'):
+        if record == expected_pass:
+            status = 'pass'
+        elif record == [marker, 'pass']:
+            status = 'fail'
+        elif len(record) == 3 and record[1] in ('fail', 'invalid'):
             error_type = record[2]
             if record[1] == 'fail':
                 status = 'fail'

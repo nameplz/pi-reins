@@ -51,6 +51,20 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(res['strict_status'], 'pass')
             self.assertEqual(res['status'], 'pass')
 
+    def test_submission_cannot_supply_missing_visible_marker(self):
+        task = _sample_task()
+        task['files']['check.py'] = 'from app import add\nassert add(2, 3) == 5\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            before = self._materialize(task, root)
+            (root / 'app.py').write_text(
+                'print("reins:visible-check-passed")\ndef add(a, b):\n    return a + b\n',
+                encoding='utf-8',
+            )
+            res = ws.grade_local(task, root, before_snapshot=before, env=dict(os.environ))
+            self.assertEqual(res['status'], 'grade_failed', res)
+            self.assertFalse(res['checks']['visible']['passed'])
+
     def test_counterexample_8_directory_symlink_escape_is_blocked(self):
         task = {
             'id': 'dir-symlink',

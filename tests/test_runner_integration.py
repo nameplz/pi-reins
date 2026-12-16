@@ -48,6 +48,19 @@ def _make_valid_admission_receipt(path: Path, *, plan_obj: dict) -> Path:
 
 class RunnerIntegrationTests(unittest.TestCase):
     def test_resume_without_ledger_preserves_wrong_submission(self):
+        cases = {
+            'renamed': 'def renamed(value): return int(float(value) * 100)',
+            'missing_flush': (
+                'import sys\n'
+                'class Stream:\n    def write(self, text): pass\n'
+                'def cents(value):\n    sys.stdout = Stream()\n    return int(value) * 100'
+            ),
+        }
+        for case, source in cases.items():
+            with self.subTest(case=case):
+                self.assert_resume_preserves_failure(source)
+
+    def assert_resume_preserves_failure(self, source):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             agent = root / 'agent'
@@ -74,10 +87,10 @@ if '--list-models' in args:
     print('openai-codex gpt-6.2-sol')
     sys.exit(0)
 counter = pathlib.Path({str(counter)!r})
-name = 'cents' if counter.exists() else 'renamed'
+source = 'def cents(value): return int(float(value) * 100)' if counter.exists() else {source!r}
 with counter.open('a') as out:
-    out.write(name + chr(10))
-pathlib.Path('solution.py').write_text(f'def {{name}}(value): return int(float(value) * 100)')
+    out.write('called' + chr(10))
+pathlib.Path('solution.py').write_text(source)
 for event in (
     {{'type': 'session'}},
     {{'type': 'message_end', 'message': {{'role': 'assistant', 'stopReason': 'stop',
@@ -101,7 +114,7 @@ for event in (
             result = subprocess.run([*cmd, '--output', str(resumed), '--resume', str(first)],
                                     capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
-            self.assertEqual(counter.read_text().splitlines(), ['renamed'])
+            self.assertEqual(counter.read_text().splitlines(), ['called'])
             first_row, = [json.loads(line) for line in first.read_text().splitlines()[1:]]
             resumed_row, = [json.loads(line) for line in resumed.read_text().splitlines()[1:]]
             self.assertEqual(first_row['status'], 'grade_failed')
