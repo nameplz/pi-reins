@@ -8,6 +8,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'eval'))
 import external_trial
+import compaction_trial
 import local_grade
 import run
 import stateful_trial
@@ -28,7 +29,10 @@ def grade_submission(task, edits, suite, *, mode='external_local'):
         if not edits.keys() <= editable:
             raise ValueError('reference edits outside task scope')
         for path, body in edits.items():
-            (work / path).write_text(body, encoding='utf-8')
+            if body is None:
+                (work / path).unlink()
+            else:
+                (work / path).write_text(body, encoding='utf-8')
         if mode == 'inline':
             env = run.clean_env(root)
             if suite in run.STATEFUL_SUITES:
@@ -137,7 +141,9 @@ class V3LocalGradeTests(unittest.TestCase):
                 for script, error in (
                     ('assert answer == 42', 'NameError'),
                     ('import missing_fixture', 'ModuleNotFoundError'),
+                    ('from pathlib import Path\nPath("missing-fixture").read_text()', 'FileNotFoundError'),
                     ('import os\nos._exit(1)', None),
+                    ('import os, signal\nos.kill(os.getpid(), signal.SIGKILL)', None),
                     ('def bad syntax', 'SyntaxError'),
                 ):
                     with self.subTest(script=script):
@@ -148,6 +154,35 @@ class V3LocalGradeTests(unittest.TestCase):
                 for script in ('answer = 41', 'answer = undefined', 'answer ='):
                     result = grade_submission(task, {'app.py': script}, 'medium-dev', mode=mode)
                     self.assertEqual(result['status'], 'grade_failed', result)
+
+    def test_smoke_reference_export_is_required(self):
+        task = next(t for t in json.loads(run.SUITES['smoke'].read_text()) if t['id'] == 'money-rounding')
+        for mode in ('inline', 'external_local'):
+            for source in ('def renamed(value):\n    return 1\n', ''):
+                with self.subTest(mode=mode, source=source):
+                    result = grade_submission(task, {'solution.py': source}, 'smoke', mode=mode)
+                    self.assertEqual((result['status'], result['functional_status']), ('grade_failed', 'fail'), result)
+
+    def test_compaction_rejects_malformed_or_deleted_observation(self):
+        starter = json.loads(run.SUITES['compaction'].read_text())[0]
+        task = compaction_trial.task_fixture(starter)
+        for value, expected in (('', 'grade_failed'), ('{bad', 'grade_failed'), (None, 'scope_violation')):
+            with self.subTest(observation=value):
+                result = grade_submission(task, {'observed.json': value}, 'compaction', mode='inline')
+                self.assertEqual((result['status'], result['functional_status']), (expected, 'fail'), result)
+
+    def test_mini_kv_rejects_a_compaction_that_loses_the_wal(self):
+        from tests.test_medium_dev import MEDIUM_REFERENCES
+
+        task = next(t for t in json.loads(run.SUITES['medium-dev'].read_text()) if t['id'] == 'mini-kv-wal-compaction')
+        edits = mutate(MEDIUM_REFERENCES[task['id']], 'kv/store.py', 'return compact(self.path)',
+                       'self.path.unlink()\n        return len(self._data)')
+        for mode in ('inline', 'external_local'):
+            with self.subTest(mode=mode):
+                result = grade_submission(task, edits, 'medium-dev', mode=mode)
+                self.assertTrue(result['checks']['visible']['passed'], result)
+                self.assertEqual((result['status'], result['functional_status']), ('grade_failed', 'fail'), result)
+                self.assertEqual(result['checks']['hidden_grade']['error_type'], 'AssertionError')
 
     def test_maintenance_references(self):
         from tests.test_eval import MAINTENANCE_FIXES
@@ -174,9 +209,11 @@ class V3LocalGradeTests(unittest.TestCase):
                 self.assert_reference_passes(task, upstream_reference(task, root), 'upstream')
 
     def assert_reference_passes(self, task, edits, suite):
-        result = grade_submission(task, edits, suite)
-        self.assertTrue(result['checks']['visible']['passed'], result['checks'])
-        self.assertEqual(result['status'], 'pass', result['checks'])
+        for mode in ('inline', 'external_local'):
+            with self.subTest(mode=mode):
+                result = grade_submission(task, edits, suite, mode=mode)
+                self.assertTrue(result['checks']['visible']['passed'], result['checks'])
+                self.assertEqual(result['status'], 'pass', result['checks'])
 
 
 def mutate(reference, path, before, after):

@@ -47,6 +47,66 @@ def _make_valid_admission_receipt(path: Path, *, plan_obj: dict) -> Path:
 
 
 class RunnerIntegrationTests(unittest.TestCase):
+    def test_resume_without_ledger_preserves_wrong_submission(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agent = root / 'agent'
+            agent.mkdir()
+            (agent / 'auth.json').write_text('{"oauth": true}', encoding='utf-8')
+            manifest = root / 'dev.json'
+            manifest.write_text(json.dumps([{
+                'id': 'rounding', 'split': 'dev', 'prompt': 'Fix cents',
+                'source': 'def cents(value):\n    return 0',
+                'visible': 'assert cents("1.00") == 100',
+                'grade': 'assert cents("1.50") == 150',
+            }]), encoding='utf-8')
+            counter = root / 'calls.txt'
+            fake = _write_exec(root / 'fake-pi', f'''#!{sys.executable}
+import json, pathlib, sys
+args = sys.argv[1:]
+if '--version' in args:
+    print('1.9.1')
+    sys.exit(0)
+if args[:2] == ['auth', 'check']:
+    print(json.dumps({{'authType': 'oauth', 'status': 'ready'}}))
+    sys.exit(0)
+if '--list-models' in args:
+    print('openai-codex gpt-6.2-sol')
+    sys.exit(0)
+counter = pathlib.Path({str(counter)!r})
+name = 'cents' if counter.exists() else 'renamed'
+with counter.open('a') as out:
+    out.write(name + chr(10))
+pathlib.Path('solution.py').write_text(f'def {{name}}(value): return int(float(value) * 100)')
+for event in (
+    {{'type': 'session'}},
+    {{'type': 'message_end', 'message': {{'role': 'assistant', 'stopReason': 'stop',
+        'usage': {{'input': 1, 'output': 1, 'cacheRead': 0, 'cacheWrite': 0, 'totalTokens': 2}}}}}},
+    {{'type': 'agent_settled', 'aborted': False}},
+):
+    print(json.dumps(event))
+''')
+            cmd = [sys.executable, '-B', str(ROOT / 'eval/run.py'), '--manifest', str(manifest)]
+            plan = root / 'plan.json'
+            planned = subprocess.run([*cmd, '--model', 'openai-codex/gpt-6.2-sol', '--thinking', 'medium',
+                                      '--suite', 'smoke', '--stock-only', '--repeats', '1', '--seconds', '30',
+                                      '--plan-only', '--plan-out', str(plan)], capture_output=True, text=True)
+            self.assertEqual(planned.returncode, 0, planned.stderr)
+            receipt = _make_valid_admission_receipt(root / 'admission.json', plan_obj=plan_mod.load_plan(plan))
+            cmd += ['--pi', str(fake), '--agent-dir', str(agent), '--plan', str(plan),
+                    '--admission', str(receipt), '--confirm-isolated-and-authorized']
+            first, resumed = root / 'first.jsonl', root / 'resumed.jsonl'
+            result = subprocess.run([*cmd, '--output', str(first)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+            result = subprocess.run([*cmd, '--output', str(resumed), '--resume', str(first)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+            self.assertEqual(counter.read_text().splitlines(), ['renamed'])
+            first_row, = [json.loads(line) for line in first.read_text().splitlines()[1:]]
+            resumed_row, = [json.loads(line) for line in resumed.read_text().splitlines()[1:]]
+            self.assertEqual(first_row['status'], 'grade_failed')
+            self.assertEqual(resumed_row, first_row)
+
     def test_dockerfile_copy_paths_match_dockerignore_and_exclude_contracts(self):
         dockerfile = (ROOT / 'eval/docker/Dockerfile').read_text(encoding='utf-8')
         dockerignore = (ROOT / 'eval/docker/Dockerfile.dockerignore').read_text(encoding='utf-8')

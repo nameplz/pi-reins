@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'eval'))
 
 import admission
+import plan as plan_mod
 import run
 
 
@@ -31,6 +32,35 @@ def _make_counting_stub(path: Path, counter_file: Path) -> Path:
 
 
 class AdmissionGateTests(unittest.TestCase):
+    def test_external_dev_plans_require_verified_references(self):
+        for suite in ('tbench', 'swebench'):
+            with self.subTest(suite=suite), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                manifest = root / 'dev.json'
+                tasks = [{'id': 'external-dev-task', 'split': 'dev', 'prompt': 'Fix the task'}]
+                manifest.write_text(json.dumps(tasks), encoding='utf-8')
+                plan = plan_mod.build_plan(
+                    pi_version=run.VERSION, codex_version=None, model='openai-codex/gpt-6.2-sol',
+                    thinking='medium', suite=suite, split='dev', repeats=1, seconds_per_invocation=30,
+                    trial_seconds=None, retry_rate_limit=0, rate_limit_wait=60, arms=['stock'],
+                    force_compact=None, tasks=tasks, fixtures_sha256=plan_mod.sha256_file(manifest),
+                    template_sha256='a' * 64, candidate_sha256=None, scope_policy_sha256='b' * 64,
+                    eval_dir=ROOT / 'eval', stock_only=True,
+                )
+                plan_path, receipt_path = root / 'plan.json', root / 'admission.json'
+                plan_mod.write_plan(plan, plan_path)
+                with patch.object(admission, '_gate_dev_unit_tests', return_value=(True, {'returncode': 0})):
+                    code = admission.main(['--plan', str(plan_path), '--dev-manifest', str(manifest),
+                                           '--output', str(receipt_path)])
+                receipt = json.loads(receipt_path.read_text())
+                self.assertEqual(code, 1, receipt)
+                self.assertFalse(receipt['admitted'])
+                self.assertFalse(receipt['holdout_touched'])
+                gate = receipt['gates']['dev_fixtures_and_mutants']
+                self.assertFalse(gate['passed'])
+                self.assertIn(f'{suite}: admission has no reference verification for this suite',
+                              gate['details']['errors'])
+
     def test_a_reference_failure_blocks_admission_without_reading_mixed_manifests(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'medium-dev.json'
@@ -63,6 +93,7 @@ class AdmissionGateTests(unittest.TestCase):
         self.assertFalse(receipt['holdout_touched'])
         self.assertEqual(receipt['live_model_calls'], 0)
         self.assertTrue(receipt['gates']['dev_unit_tests']['details']['skipped'])
+        self.assertIn('upstream', receipt['gates']['dev_fixtures_and_mutants']['details']['unverified_suites'])
         # All non-skipped gates still pass cleanly on Dev-only inputs
         for g in ('dev_isolation', 'docker_image_isolation', 'dev_fixtures_and_mutants',
                   'contracts_and_pytest_collection', 'fault_injection_and_plan'):

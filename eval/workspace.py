@@ -2,6 +2,7 @@
 """Root-anchored O_NOFOLLOW|O_NONBLOCK workspace hygiene, single-read ScoringCopy, and isolated local grading (v3)."""
 from __future__ import annotations
 
+import ast
 import errno
 import hashlib
 import os
@@ -500,7 +501,7 @@ def _default_run_cmd(argv: list[str], cwd: Path, env: dict[str, str], seconds: i
         return 'timeout', None, out
 
 
-def run_python_check(script, directory, env, seconds, executor, *, editable, required_marker=None):
+def run_python_check(script, directory, env, seconds, executor, *, editable, exports=(), required_marker=None):
     """Run a trusted probe and return its verdict without exporting check output."""
     marker = secrets.token_hex(16)
     wrapped = f"""
@@ -528,8 +529,10 @@ def _reins_check():
                 module_paths = (module + ".py", module + "/__init__.py")
                 files.extend(module_paths)
                 files.extend(os.path.join("src", path) for path in module_paths)
-        # Assertions and malformed result shapes express behavioral check failures.
-        failed = isinstance(error, (AssertionError, AttributeError, KeyError, IndexError, TypeError))
+        if isinstance(error, OSError) and isinstance(error.filename, (str, bytes)):
+            files.append(os.fsdecode(error.filename))
+        failed = not isinstance(error, (NameError, ImportError, SyntaxError, OSError))
+        failed = failed or (isinstance(error, NameError) and error.name in {exports!r})
         failed = failed or any(os.path.relpath(path) in editable for path in files)
         verdict = "fail" if failed else "invalid"
         print("\\n" + {marker!r}, verdict, type(error).__name__, flush=True)
@@ -545,6 +548,7 @@ _reins_check()
     lines = out.decode('utf-8', errors='replace').splitlines()
     records = [line.split() for line in lines if line.startswith(marker + ' ')]
     error_type = None
+    # An abrupt exit, or a source NUL that Python rejects without a file location, can leave no attributable failure.
     status = 'grader_timeout' if outcome == 'timeout' else 'grader_invalid'
     if outcome == 'exited' and len(records) == 1:
         record = records[0]
@@ -626,6 +630,16 @@ def grade_local(
 
     is_source_format = 'source' in task and 'solution.py' in task['files']
     source_prelude = 'from solution import *\n' if is_source_format else ''
+    exports = ()
+    if is_source_format:
+        try:
+            starter = ast.parse(task['files']['solution.py'])
+        except SyntaxError:
+            pass
+        else:
+            exports = tuple(node.name for node in starter.body
+                            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                            and not node.name.startswith('_'))
 
     def run_isolated_check(name: str, script_body: str, *, require_extra_marker: str | None = None, inject_source: bool = False) -> str:
         prelude = source_prelude if inject_source else ''
@@ -635,7 +649,7 @@ def grade_local(
             pre_snap = snapshot_workspace(scoring_dir)
             status, checks[name] = run_python_check(
                 prelude + script_body, scoring_dir, grade_env, seconds, executor,
-                editable=allowed_editable, required_marker=require_extra_marker,
+                editable=allowed_editable, exports=exports, required_marker=require_extra_marker,
             )
             post_snap = snapshot_workspace(scoring_dir)
             side = diff_workspace(pre_snap, post_snap, set())['changed']

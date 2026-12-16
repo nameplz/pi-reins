@@ -249,18 +249,24 @@ def _gate_dev_fixtures_and_mutants(
     public_manifests = dict(PURE_DEV_MANIFESTS)
     evidence: dict[str, dict] = {}
     errors = []
+    unverified_suites = {}
     suites = dict(LOCAL_DEV_MANIFESTS)
     plan_suite = plan['suite'] if plan else None
-    if upstream_root is None and plan_suite != 'upstream':
+    if upstream_root is None:
         del suites['upstream']
+        reason = '--upstream-root must contain the pinned archives and reference repositories'
+        unverified_suites['upstream'] = reason
+        if plan_suite == 'upstream':
+            errors.append(f'upstream: {reason}')
     if plan_suite in ('smoke', 'maintenance', 'stateful'):
         suites[plan_suite] = dev_manifest
+    elif plan_suite in ('swebench', 'tbench'):
+        reason = 'admission has no reference verification for this suite'
+        unverified_suites[plan_suite] = reason
+        errors.append(f'{plan_suite}: {reason}')
     for suite, path in suites.items():
         if path is None:
             errors.append(f'{suite}: supply a physically Dev-only --dev-manifest for this plan')
-            continue
-        if suite == 'upstream' and upstream_root is None:
-            errors.append('upstream: --upstream-root must contain the pinned archives and reference repositories')
             continue
         path = ROOT / path
         try:
@@ -320,7 +326,8 @@ def _gate_dev_fixtures_and_mutants(
     ], timeout=90)
     tail = (proc.stderr or proc.stdout).strip().splitlines()[-3:]
     return not errors and proc.returncode == 0, {
-        'cases': evidence, 'errors': errors, 'returncode': proc.returncode, 'summary_tail': tail,
+        'cases': evidence, 'unverified_suites': unverified_suites, 'errors': errors,
+        'returncode': proc.returncode, 'summary_tail': tail,
     }
 
 
