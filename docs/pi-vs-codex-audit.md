@@ -39,7 +39,7 @@ To bridge the gap between 100%-ceiling tasks (Maintenance, Resume-after-edit, Te
 ## 3. Historical packaging diagnostics (`PackError`) & Plan-Hash Resume (`--resume`)
 
 - **`eval/external_trial.py`**: `pack()` now raises `PackError` carrying structured diagnostics (`pack_stage`, `exception_type`, `errno`, `workspace_file_count`, `workspace_bytes`, `dest_free_bytes`, `dest_total_bytes`), unlinks any partial tar, and verifies the written tar's SHA-256 immediately per trial. `run_submission()` attaches `pack_diagnostics` and classifies `errno.ENOSPC` as `pack_enospc` instead of generic `submission_invalid`.
-- **`eval/run.py`**: Added deterministic `compute_plan_hash()` (`plan_hash` emitted in experiment headers) and `--resume <interrupted.jsonl>` (`load_resumable_state()`), to validate `plan_hash` and preserve valid completed slots from the earlier run. The current runner keeps completed submission failures, verifies submission tar SHA-256s, and refuses corrupt tarballs unless the operator opts into quarantine. [Current resume behavior](evaluation.md#current-v3-grading-and-admission)
+- **`eval/run.py`**: Added deterministic `compute_plan_hash()` (`plan_hash` emitted in experiment headers) and `--resume <interrupted.jsonl>` (`load_resumable_state()`), to validate `plan_hash` and preserve valid completed slots from the earlier run. The current runner keeps completed `grade_failed` and `scope_violation` rows, verifies submission tar SHA-256s, and refuses corrupt tarballs unless the operator opts into quarantine. If the ledger records a prior attempt and its submission directory is missing, `--resume-attempts` exits with code 2. [Current resume behavior](evaluation.md#current-v3-grading-and-admission)
 
 ---
 

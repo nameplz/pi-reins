@@ -2,7 +2,7 @@
 
 Benchmark v2 addresses the ceiling effect observed in the `0.1.0` pilot, where stock Pi 1.9.1 with `openai/gpt-6.2-sol` passed 100% of all small single-file and hand-guided maintenance fixtures. It keeps the existing non-root Docker isolation, Squid egress allowlist (`auth.openai.com`, `api.openai.com`), disposable OAuth profile, and no-transcript telemetry rules unchanged.
 
-This page describes the historical v2 design and commands. The current runner requires plan-bound Dev admission and does not admit either external suite. [Current evaluation protocol](evaluation.md#current-v3-grading-and-admission)
+This page describes the historical v2 design and commands. Current admission requires a Dev-only plan and rejects holdout. SWE-bench and Terminal-Bench remain unadmitted pending Docker reference checks. [Current evaluation protocol](evaluation.md#current-v3-grading-and-admission)
 
 Live results, scoring corrections, and the extension gate are recorded in [Benchmark v2 results](benchmark-v2-results.md).
 
@@ -36,7 +36,7 @@ Every v2 run records both `status` and a structured `failure_category` so harnes
 
 ## Historical commands for each track
 
-### Track 3 (`stateful`) — Ready immediately, zero external downloads
+### Track 3 (`stateful`) — Original local calibration
 
 ```sh
 docker compose -f eval/docker/compose.yml exec -T runner python3 eval/run.py \

@@ -255,6 +255,10 @@ class V3LocalGradeTests(unittest.TestCase):
                 'ok = True if answer else False\nassert ok',
                 'assert str(answer).startswith("4")',
                 'assert str(answer).endswith("1")',
+                'match answer:\n    case 41:\n        ok = True\nassert ok',
+                'assert answer.__eq__(42)',
+                'assert answer.__ne__(42)',
+                'import operator\nassert operator.eq(answer, 42)',
                 'ok = str(answer).endswith("1")\nassert ok',
             ):
                 with self.subTest(mode=mode, check=check):

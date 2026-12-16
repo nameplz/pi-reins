@@ -590,6 +590,7 @@ _COMPARISONS = {
 # Calls to task APIs (including boolean-valued APIs) are observations. Built-in
 # predicates on their results would let the child decide a fixture condition.
 _PREDICATE_METHODS = {
+    '__eq__', '__ne__', 'eq',
     'startswith', 'endswith', 'isalnum', 'isalpha', 'isascii', 'isdecimal', 'isdigit',
     'isidentifier', 'islower', 'isnumeric', 'isprintable', 'isspace', 'istitle', 'isupper',
     'isdisjoint', 'issubset', 'issuperset',
@@ -599,7 +600,7 @@ _PREDICATE_FUNCTIONS = {'all', 'any', 'bool', 'callable', 'hasattr', 'isinstance
 
 def _contains_judgment(node):
     for part in ast.walk(node):
-        if isinstance(part, (ast.Assert, ast.Raise, ast.Compare, ast.BoolOp, ast.Not, ast.IfExp, ast.NamedExpr)):
+        if isinstance(part, (ast.Assert, ast.Raise, ast.Match, ast.Compare, ast.BoolOp, ast.Not, ast.IfExp, ast.NamedExpr)):
             return True
         if isinstance(part, ast.Call):
             if isinstance(part.func, ast.Attribute) and part.func.attr in _PREDICATE_METHODS:

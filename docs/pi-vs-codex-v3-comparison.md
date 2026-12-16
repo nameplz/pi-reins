@@ -2,7 +2,7 @@
 
 Head-to-head paired A/B comparison on `pi-reins` (`main`, commit `6bc9407`, plus offline `dask==2023.5.0` grader re-grade with 0 additional model calls) comparing **stock Pi 1.9.1** (`stock`) against **stock Codex CLI 0.174.0** (`codex`) under identical model (`openai/gpt-6.2-sol`, `medium` reasoning), plan-bound Dev-only admission gates (`admitted: true`, `holdout_touched: false`, `live_model_calls: 0`), isolated non-root public Docker runner (`pi-reins-runner:v3` + Squid egress allowlist), per-slot SHA-256 export with fsynced receipts (`eval/export_submission.py`), and credential-free network-disabled independent grading (`pi-reins-grader:v3`, `--network none`).
 
-These are historical v3 results from before the local grader and admission fixes. The recorded scores and costs have not been rescored. The SWE-bench admission receipt in this record applies to the earlier checkout. [Current evaluation protocol](evaluation.md#current-v3-grading-and-admission)
+These scores and costs describe the pre-fix v3 run. The new supervisor has not rescored the submissions. Changed fixture and grader digests invalidate the old plans and receipts for new runs. Current admission blocks SWE-bench and Terminal-Bench until Docker reference checks exist. [Current evaluation protocol](evaluation.md#current-v3-grading-and-admission)
 
 All figures below were reported directly from `eval/report.py --attempts <ledger> --pricing eval/pricing.json` (`pricing.json` v`2026.12.1`, `Decimal` arithmetic: Input `$2.00/1M`, Cache Read `$0.10/1M`, Output `$10.00/1M`).
 

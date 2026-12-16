@@ -35,7 +35,7 @@ Input that does not start with `/reins-verify` reaches the model unchanged. The 
 
 ## Results
 
-These figures come from earlier runs, before the current v3 local grader and admission fixes. The recorded results have not been rescored.
+These pre-fix results retain the scores and costs recorded before the v3 local grader and admission changes.
 
 ### Changes to Pi
 
@@ -81,7 +81,9 @@ To summarize a results file, run `python3 eval/report.py <results.jsonl> --attem
 
 Live runs use your model subscription and let the model run shell commands. Run them only in a disposable, isolated environment. The [evaluation protocol](docs/evaluation.md) gives the commands for planning, running, and grading a live comparison in Docker.
 
-The local v3 grader runs the visible check and hidden grade in separate Python processes and scoring copies. Submission and scope failures are preserved by `--resume`. Grader faults have a separate status. Current admission verifies local Dev references and blocks new SWE-bench and Terminal-Bench plans until their references can be verified. A receipt records whether the upstream fixtures were available.
+The local v3 grader runs the visible check and self-contained hidden grades in separate processes and scoring copies. A trusted supervisor compares the returned values and alone writes the verdict. Submission output and exit status cannot establish a pass. The [protocol](docs/evaluation.md#current-v3-grading-and-admission) explains the limits of this separation and how `--resume` retains completed submission and scope failures.
+
+Generate fresh plans and admission receipts because the fixture and grader digests changed. A failing reference blocks admission. Without `--upstream-root`, the receipt lists upstream in `unverified_suites`. SWE-bench and Terminal-Bench remain blocked pending Docker reference checks.
 
 ## Documentation
 

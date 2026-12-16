@@ -1,6 +1,6 @@
 # Benchmark v3 Overhaul Implementation & Cross-Review Resolution Summary
 
-This is the original v3 implementation and review record. Its test counts, image checks, plan hashes, and admission receipts describe that checkout. The current local grader uses independent visible and hidden probes and preserves completed submission failures on resume. Current admission verifies local Dev references and rejects SWE-bench and Terminal-Bench plans. [Current evaluation protocol](evaluation.md#current-v3-grading-and-admission)
+This is the original v3 implementation and review record. Its test counts, image checks, plan hashes, and admission receipts describe that checkout. The current local grader uses separate visible and hidden processes. Only the supervisor compares operands and writes the verdict. Resume keeps completed `grade_failed` and `scope_violation` rows. The changed digests require new plans and receipts. Current admission verifies local Dev references and rejects SWE-bench and Terminal-Bench plans. The Docker checks below predate these fixes. [Current evaluation protocol](evaluation.md#current-v3-grading-and-admission)
 
 Implemented the full **P0 → P1 → P2** v3 benchmark overhaul (`/tmp/astra-v3-benchmark-spec.md`) and resolved all **30 findings** (14 Blocker, 14 Major, 2 Minor) across both the 1st (`/tmp/astra-v3-review.md`) and 2nd (`/tmp/astra-v3-rereview.md`) Codex `gpt-6.3-astra` strict cross-reviews on `pi-reins` (`main`), aligned with `adaptive-pi-harness-master-prompt.md`.
 
