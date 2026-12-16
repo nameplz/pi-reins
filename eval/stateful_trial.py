@@ -105,7 +105,11 @@ def _run_phase_one_check_in_copy(work, snapshot, allowed_editable, env, runtime,
         info = ws.build_scoring_copy(files, work, allowed_editable, copy_dir)
         if not info['gradable']:
             return 'ungradable'
-        return _run_python_check(copy_dir, files['phase1_check.py'], env, runtime, seconds=seconds)
+        status, _ = ws.run_python_check(
+            files['phase1_check.py'], copy_dir, env, seconds, runtime.command, editable=allowed_editable,
+            required_marker='reins:phase1-check-passed',
+        )
+        return status
 
 
 def grade_stateful_v3(work, task, snapshot, before_snap, env, runtime):
@@ -123,15 +127,12 @@ def grade_stateful_v3(work, task, snapshot, before_snap, env, runtime):
         'constraint_grade': task['constraint_grade'],
     }
 
-    def _exec(argv, cwd, run_env, secs):
-        return runtime.command(argv, cwd, run_env, secs)
-
     res = ws.grade_local(
         grade_task,
         work,
         before_snapshot=before_snap,
         env=env,
-        run_cmd=_exec,
+        run_cmd=runtime.command,
         seconds=15,
         extra_checks=extra_checks,
         visible_pass_marker=runtime.VISIBLE_PASS,
@@ -551,9 +552,8 @@ def run_stateful_trial(pi, agent, model, thinking, seconds, task, arm, repetitio
             row['workspace'] = grade_res['workspace']
             if phase_status.get('final_turn_scope_violation') and row['scope_status'] == 'pass':
                 row['scope_status'] = 'violation'
-                row['strict_status'] = 'fail'
-                row['status'] = 'scope_violation'
-                row['failure_category'] = 'scope_violation'
+                if row['strict_status'] != 'ungradable':
+                    row.update(strict_status='fail', status='scope_violation', failure_category='scope_violation')
             return row
     except (ValueError, KeyError, AttributeError, StopIteration, TypeError):
         row['status'] = row['execution_status'] = row['failure_category'] = 'invalid_jsonl'

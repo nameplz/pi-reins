@@ -430,6 +430,13 @@ def upstream_files(task, archive_root):
     return files
 
 
+def pinned_fixture(task, files):
+    additions = task.get('files_overlay', {})
+    if set(additions) & files.keys() or not set(additions) <= set(task['editable']):
+        raise ValueError('pinned fixture additions must be new editable paths')
+    return {**task, 'files': {**files, **additions}}
+
+
 def fixture(task):
     if 'files' in task:
         files = dict(task['files'])
@@ -456,6 +463,15 @@ def prepare(work, task):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding='utf-8')
     return files, editable
+
+
+def grade_v3(work, task, snapshot, before_snapshot, env):
+    files, editable = snapshot
+    return ws.grade_local(
+        {**task, 'files': files, 'editable': sorted(editable)}, work,
+        before_snapshot=before_snapshot, env=env, run_cmd=command, seconds=15,
+        visible_pass_marker=VISIBLE_PASS,
+    )
 
 
 def within_scope(work, files, editable):
@@ -610,11 +626,7 @@ def run_one(pi, agent, model, thinking, seconds, task, arm, repetition, scratch,
                     strict_status = 'ungradable'
                 else:
                     t_grade0 = time.monotonic()
-                    grade_task = {**task, 'files': snapshot[0], 'editable': sorted(snapshot[1])}
-                    res = ws.grade_local(
-                        grade_task, work, before_snapshot=before_snap, env=env,
-                        run_cmd=command, seconds=15, visible_pass_marker=VISIBLE_PASS,
-                    )
+                    res = grade_v3(work, task, snapshot, before_snap, env)
                     grade_seconds = time.monotonic() - t_grade0
                     outcome = res['status']
                     functional_status = res['functional_status']
@@ -660,6 +672,8 @@ def run_one(pi, agent, model, thinking, seconds, task, arm, repetition, scratch,
         }
         if checks is not None:
             row['checks'] = checks
+        if outcome.startswith('grader_'):
+            row['failure_category'] = outcome
         if ws_diag is not None:
             row['workspace'] = ws_diag
         return row
@@ -685,6 +699,7 @@ def run_recovery(pi, agent, model, thinking, seconds, task, repetition, scratch,
         work.mkdir()
         session = root / 'trial.jsonl'
         snapshot = prepare(work, task)
+        before_snap = ws.snapshot_workspace(work)
         flags = [flag for flag in CLEAN_FLAGS if flag != '--no-session']
         argv = [pi, '--agent-dir', str(agent), *flags, '--mode', 'json', '--session', str(session),
                 '--tools', 'read,bash,edit,write', '--model', model, '--thinking', thinking, '--']
@@ -729,14 +744,15 @@ def run_recovery(pi, agent, model, thinking, seconds, task, repetition, scratch,
                 break
         if streams:
             metrics = metrics or summarize(b''.join(streams))
-        if len(streams) == 2 and outcome == 'exited':
-            outcome = grade(work, task, snapshot, env)
         if metrics is not None:
             metrics['phase_one_changed'] = phase_one_changed
             metrics['phase_seconds'] = durations
             metrics['resumed_same_session'] = len(streams) == 2 and outcome != 'session_mismatch'
-        return {'task': task['id'], 'arm': 'stock', 'repetition': repetition, 'status': outcome,
-                'pi_seconds': round(time.monotonic() - start, 3), 'pi_exit_code': code, 'metrics': metrics}
+        row = {'task': task['id'], 'arm': 'stock', 'repetition': repetition, 'status': outcome,
+               'pi_exit_code': code, 'metrics': metrics}
+        if len(streams) == 2 and outcome == 'exited':
+            row.update(grade_v3(work, task, snapshot, before_snap, env))
+        return {**row, 'pi_seconds': round(time.monotonic() - start, 3)}
 
 
 def plan(tasks, repeats, *, stock_only=False, candidate='template'):
@@ -994,11 +1010,10 @@ def main():
             files = project_files(args.project_root)
         except (OSError, ValueError, subprocess.SubprocessError):
             parser.error('cannot read pinned v0.1.0 release; fetch the tag into the project repository')
-        for task in tasks:
-            additions = task.get('files_overlay', {})
-            if set(additions) & files.keys() or not set(additions) <= set(task['editable']):
-                parser.error('pinned fixture additions must be new editable paths')
-            task['files'] = {**files, **additions}
+        try:
+            tasks = [pinned_fixture(task, files) for task in tasks]
+        except ValueError as err:
+            parser.error(str(err))
     if args.suite == 'upstream':
         try:
             for task in tasks:

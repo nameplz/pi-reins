@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'eval'))
@@ -30,6 +31,32 @@ def _make_counting_stub(path: Path, counter_file: Path) -> Path:
 
 
 class AdmissionGateTests(unittest.TestCase):
+    def test_a_reference_failure_blocks_admission_without_reading_mixed_manifests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'medium-dev.json'
+            fixtures = json.loads(run.SUITES['medium-dev'].read_text())
+            fixtures[0]['grade'] += '\nraise AssertionError("intentional reference regression")'
+            path.write_text(json.dumps(fixtures), encoding='utf-8')
+            manifests = {**admission.LOCAL_DEV_MANIFESTS, 'medium-dev': path}
+            read_json = admission._AuditObserver.read_json
+            mixed = {run.SUITES[suite].resolve() for suite in admission.MIXED_MANIFEST_SUITES}
+
+            def checked_read(observer, manifest):
+                self.assertNotIn(manifest.resolve(), mixed)
+                return read_json(observer, manifest)
+
+            with (patch.object(admission, 'LOCAL_DEV_MANIFESTS', manifests),
+                  patch.object(admission._AuditObserver, 'read_json', checked_read),
+                  patch.object(admission, '_gate_dev_unit_tests', return_value=(True, {'returncode': 0}))):
+                result = admission.run_admission()
+
+            gate = result['gates']['dev_fixtures_and_mutants']
+            self.assertFalse(result['admitted'])
+            self.assertFalse(result['holdout_touched'])
+            self.assertFalse(gate['passed'])
+            self.assertTrue(any('reference did not pass external_local' in error
+                                for error in gate['details']['errors']), gate)
+
     def test_counterexample_1_skipped_gate_cannot_be_admitted(self):
         receipt = admission.run_admission(skip_unit_tests=True)
         self.assertFalse(receipt['admitted'])

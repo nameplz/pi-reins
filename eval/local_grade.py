@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -26,7 +25,6 @@ def grade_local_submission(
     env: dict[str, str] | None = None,
 ) -> dict:
     """Unpack a public submission tar and grade it against the private task spec in a fresh temp dir."""
-    run_env = dict(env or os.environ)
     if suite in run_mod.STATEFUL_SUITES:
         if not private_task.get('functional_grade') or not private_task.get('constraint_grade'):
             raise ValueError(f'private task {private_task.get("id")!r} is missing functional_grade or constraint_grade')
@@ -38,6 +36,7 @@ def grade_local_submission(
 
     with tempfile.TemporaryDirectory(prefix='reins-local-grade-') as td:
         root = Path(td)
+        run_env = run_mod.clean_env(root) if env is None else dict(env)
         base_dir = root / 'base'
         sub_dir = root / 'sub'
         base_dir.mkdir()
@@ -49,15 +48,10 @@ def grade_local_submission(
             res = stateful_trial.grade_stateful_v3(sub_dir, task, snap, before_snap, run_env, run_mod)
             if isinstance(phase_status, dict) and phase_status.get('final_turn_scope_violation') and res.get('scope_status') == 'pass':
                 res['scope_status'] = 'violation'
-                res['strict_status'] = 'fail'
-                res['status'] = 'scope_violation'
-                res['failure_category'] = 'scope_violation'
+                if res['strict_status'] != 'ungradable':
+                    res.update(strict_status='fail', status='scope_violation', failure_category='scope_violation')
             return res
-        grade_task = {**task, 'files': snap[0], 'editable': sorted(snap[1])}
-        return ws.grade_local(
-            grade_task, sub_dir, before_snapshot=before_snap, env=run_env,
-            run_cmd=run_mod.command, seconds=15, visible_pass_marker=run_mod.VISIBLE_PASS,
-        )
+        return run_mod.grade_v3(sub_dir, task, snap, before_snap, run_env)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -86,7 +80,9 @@ def main(argv: list[str] | None = None) -> int:
     if plan_obj is not None:
         if plan_obj.get('grade_mode') != 'external_local':
             raise ValueError(f'local_grade.py requires grade_mode="external_local", got {plan_obj.get("grade_mode")!r}')
-        plan_mod.verify_role_bundle(plan_obj, Path(__file__).resolve().parent, role='grader')
+        eval_dir = Path(__file__).resolve().parent
+        plan_mod.verify_role_bundle(plan_obj, eval_dir, role='grader')
+        plan_mod.verify_role_bundle(plan_obj, eval_dir, role='runner')
         expected_priv_sha = plan_obj.get('private_manifest_sha256')
         if expected_priv_sha is not None and private_sha != expected_priv_sha:
             raise ValueError(f'private manifest sha256 mismatch: expected {expected_priv_sha}, got {private_sha}')

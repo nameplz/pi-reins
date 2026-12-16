@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import time
 
+import workspace
+
 CANDIDATE = Path(__file__).resolve().parent / 'candidates/compaction-hint.ts'
 
 
@@ -20,7 +22,8 @@ def task_fixture(spec):
             'visible': ('import json\nfrom pathlib import Path\n'
                         'payload = json.loads(Path("observed.json").read_text())\n'
                         f'assert set(payload) == {{{key!r}}} and isinstance(payload[{key!r}], str) and payload[{key!r}]'),
-            'grade': f'assert payload == {{{key!r}: {value!r}}}\n'}
+            'grade': ('import json\nfrom pathlib import Path\n'
+                      f'assert json.loads(Path("observed.json").read_text()) == {{{key!r}: {value!r}}}\n')}
 
 
 def compact(argv, work, env, seconds, max_stream):
@@ -74,6 +77,7 @@ def run_trial(pi, agent, model, thinking, seconds, task, arm, repetition, scratc
             work, session = root / 'work', root / 'trial.jsonl'
             work.mkdir()
             snapshot = runtime.prepare(work, task)
+            before_snap = workspace.snapshot_workspace(work)
             flags = [flag for flag in runtime.CLEAN_FLAGS if flag != '--no-session']
             # Only this generated, scope-checked fixture opts in to its local settings.
             argv = [pi, '--agent-dir', str(agent), *flags, '--approve', '--session', str(session),
@@ -127,7 +131,7 @@ def run_trial(pi, agent, model, thinking, seconds, task, arm, repetition, scratc
                 for k in runtime.TOKEN_FIELDS}
             row['metrics']['diagnostic_absent_after_compact'] = exposure
             row['metrics']['compactions'] += 1
-            row['status'] = runtime.grade(work, task, snapshot, env)
+            row.update(runtime.grade_v3(work, task, snapshot, before_snap, env))
             return row
     except (ValueError, KeyError, AttributeError, StopIteration, TypeError):
         row['status'] = 'invalid_jsonl'

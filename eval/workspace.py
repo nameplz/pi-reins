@@ -500,6 +500,67 @@ def _default_run_cmd(argv: list[str], cwd: Path, env: dict[str, str], seconds: i
         return 'timeout', None, out
 
 
+def run_python_check(script, directory, env, seconds, executor, *, editable, required_marker=None):
+    """Run a trusted probe and return its verdict without exporting check output."""
+    marker = secrets.token_hex(16)
+    wrapped = f"""
+def _reins_check():
+    import os
+    import sys
+
+    sys.path.insert(0, ".")
+    editable = {sorted(editable)!r}
+    try:
+        exec(compile({script!r}, "<reins check>", "exec"), globals())
+    except BaseException as error:
+        files = []
+        frame = error.__traceback__
+        while frame:
+            files.append(frame.tb_frame.f_code.co_filename)
+            frame = frame.tb_next
+        if isinstance(error, SyntaxError) and error.filename:
+            files.append(error.filename)
+        if isinstance(error, ImportError):
+            if error.path:
+                files.append(error.path)
+            elif error.name:
+                module = error.name.replace(".", "/")
+                module_paths = (module + ".py", module + "/__init__.py")
+                files.extend(module_paths)
+                files.extend(os.path.join("src", path) for path in module_paths)
+        # Assertions and malformed result shapes express behavioral check failures.
+        failed = isinstance(error, (AssertionError, AttributeError, KeyError, IndexError, TypeError))
+        failed = failed or any(os.path.relpath(path) in editable for path in files)
+        verdict = "fail" if failed else "invalid"
+        print("\\n" + {marker!r}, verdict, type(error).__name__, flush=True)
+        sys.exit(1)
+    print("\\n" + {marker!r}, "pass", flush=True)
+
+_reins_check()
+"""
+    try:
+        outcome, code, out = executor([sys.executable, '-I', '-S', '-B', '-c', wrapped], directory, env, seconds)
+    except OSError:
+        outcome, code, out = 'launch_error', None, b''
+    lines = out.decode('utf-8', errors='replace').splitlines()
+    records = [line.split() for line in lines if line.startswith(marker + ' ')]
+    error_type = None
+    status = 'grader_timeout' if outcome == 'timeout' else 'grader_invalid'
+    if outcome == 'exited' and len(records) == 1:
+        record = records[0]
+        if code == 0 and record == [marker, 'pass'] and (required_marker is None or required_marker in lines):
+            status = 'pass'
+        elif code == 1 and len(record) == 3 and record[1] in ('fail', 'invalid'):
+            error_type = record[2]
+            if record[1] == 'fail':
+                status = 'fail'
+    return status, {
+        'passed': status == 'pass', 'outcome': outcome, 'exit_code': code,
+        'infra_error': status if status.startswith('grader_') else None,
+        'error_type': error_type,
+    }
+
+
 def grade_local(
     task: dict[str, Any],
     workspace_root: Path,
@@ -567,30 +628,22 @@ def grade_local(
     source_prelude = 'from solution import *\n' if is_source_format else ''
 
     def run_isolated_check(name: str, script_body: str, *, require_extra_marker: str | None = None, inject_source: bool = False) -> str:
-        marker = secrets.token_hex(16)
         prelude = source_prelude if inject_source else ''
-        wrapped = 'import sys\nsys.path.insert(0, ".")\n' + prelude + script_body + f'\nprint({marker!r})\n'
         with tempfile.TemporaryDirectory(prefix=f'reins-score-{name}-') as tmp_dir:
             scoring_dir = Path(tmp_dir)
             materialize_scoring_copy(task['files'], verified_payloads, scoring_dir)
             pre_snap = snapshot_workspace(scoring_dir)
-            outcome, code, out = executor([sys.executable, '-I', '-S', '-B', '-c', wrapped], scoring_dir, grade_env, seconds)
+            status, checks[name] = run_python_check(
+                prelude + script_body, scoring_dir, grade_env, seconds, executor,
+                editable=allowed_editable, required_marker=require_extra_marker,
+            )
             post_snap = snapshot_workspace(scoring_dir)
             side = diff_workspace(pre_snap, post_snap, set())['changed']
             for k in ('added', 'modified', 'deleted'):
                 for p in side[k]:
                     if p not in grader_side_effects[k]:
                         grader_side_effects[k].append(p)
-        text = out.decode('utf-8', errors='replace') if isinstance(out, (bytes, bytearray)) else str(out)
-        lines = text.splitlines()
-        if outcome != 'exited':
-            checks[name] = {'passed': False, 'outcome': outcome, 'exit_code': code, 'infra_error': f'grader_{outcome}'}
-            return f'grader_{outcome}'
-        marker_ok = marker in lines
-        extra_ok = (require_extra_marker is None) or (require_extra_marker in lines)
-        passed = (code == 0) and marker_ok and extra_ok
-        checks[name] = {'passed': passed, 'outcome': outcome, 'exit_code': code, 'infra_error': None}
-        return 'pass' if passed else 'fail'
+        return status
 
     infra_error: str | None = None
     func_ok = True
@@ -637,6 +690,7 @@ def grade_local(
             'scope_status': scope_status,
             'constraint_status': constraint_status,
             'strict_status': 'ungradable',
+            'failure_category': infra_error,
             'checks': checks,
             'workspace': ws_diff,
         }

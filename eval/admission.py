@@ -18,6 +18,7 @@ import sys
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'eval'))
 
 import external_trial
@@ -35,6 +36,17 @@ PURE_DEV_MANIFESTS = (
     ('medium-dev', 'eval/public/medium_dev.json'),
     ('resume-after-edit', 'eval/public/resume_after_edit.json'),
 )
+
+LOCAL_DEV_MANIFESTS = {
+    'medium-dev': 'eval/medium_dev.json',
+    'resume-after-edit': 'eval/resume_after_edit.json',
+    'project': 'eval/project.json',
+    'project-long': 'eval/project-long.json',
+    'recovery': 'eval/project.json',
+    'compaction': 'eval/compaction.json',
+    'upstream': 'eval/upstream.json',
+}
+MIXED_MANIFEST_SUITES = ('smoke', 'maintenance', 'stateful', 'swebench', 'tbench')
 
 # Dev-only unit test modules (excludes legacy mixed-manifest tests test_eval.py / test_benchmark_v2.py)
 DEV_ONLY_TEST_MODULES = (
@@ -58,11 +70,14 @@ class _AuditObserver:
         self.files_read: list[str] = []
         self.holdout_records_seen: int = 0
         self.provider_calls: int = 0
+        self.manifest_digests: dict[Path, str] = {}
 
     def read_json(self, path: Path) -> Any:
         rel = str(path.resolve())
         self.files_read.append(rel)
-        data = json.loads(path.read_text(encoding='utf-8'))
+        raw = path.read_bytes()
+        self.manifest_digests[path.resolve()] = plan_mod.sha256_bytes(raw)
+        data = json.loads(raw)
         if isinstance(data, list):
             for item in data:
                 if isinstance(item, dict) and item.get('split') == 'holdout':
@@ -122,6 +137,21 @@ def _gate_dev_isolation(obs: _AuditObserver) -> tuple[bool, dict[str, Any]]:
         'holdout_records_seen': obs.holdout_records_seen,
         'errors': errors,
     }
+
+
+def _read_dev_manifest(obs: _AuditObserver, path: Path) -> list[dict]:
+    mixed_paths = {run_mod.SUITES[suite].resolve() for suite in MIXED_MANIFEST_SUITES}
+    if path.resolve() in mixed_paths:
+        raise ValueError('admission requires a physically Dev-only manifest')
+    tasks = obs.read_json(path)
+    if not isinstance(tasks, list) or not tasks or any(
+        not isinstance(task, dict) or task.get('split') != 'dev' for task in tasks
+    ):
+        raise ValueError(f'{path.name}: expected a nonempty Dev-only manifest')
+    ids = [task['id'] for task in tasks]
+    if len(set(ids)) != len(ids):
+        raise ValueError(f'{path.name}: duplicate task IDs')
+    return tasks
 
 
 def _gate_docker_image_isolation(obs: _AuditObserver, *, require_docker: bool = False) -> tuple[bool, dict[str, Any]]:
@@ -190,6 +220,8 @@ def _gate_docker_image_isolation(obs: _AuditObserver, *, require_docker: bool = 
             grader_image_ok = (g_res.returncode == 0 and 'GRADER_OK' in g_res.stdout)
             if not grader_image_ok:
                 docker_errors.append(f'grader_image_check_failed: {(g_res.stderr or g_res.stdout).strip()[:200]}')
+        elif require_docker and img_probe.returncode != 0:
+            docker_errors.append(f'docker image probe failed: {img_probe.stderr.strip()[:240]}')
         elif require_docker:
             docker_errors.append('pi-reins-runner:v3 or pi-reins-grader:v3 image not built locally')
     elif require_docker:
@@ -208,17 +240,88 @@ def _gate_docker_image_isolation(obs: _AuditObserver, *, require_docker: bool = 
     }
 
 
-def _gate_dev_fixtures_and_mutants(obs: _AuditObserver) -> tuple[bool, dict[str, Any]]:
+def _gate_dev_fixtures_and_mutants(
+    obs: _AuditObserver, *, plan: dict | None, dev_manifest: Path | None, upstream_root: Path | None,
+) -> tuple[bool, dict[str, Any]]:
+    from compaction_trial import task_fixture as compaction_fixture
+    from tests.test_v3_local_grades import verify_dev_task
+
+    public_manifests = dict(PURE_DEV_MANIFESTS)
+    evidence: dict[str, dict] = {}
+    errors = []
+    suites = dict(LOCAL_DEV_MANIFESTS)
+    plan_suite = plan['suite'] if plan else None
+    if upstream_root is None and plan_suite != 'upstream':
+        del suites['upstream']
+    if plan_suite in ('smoke', 'maintenance', 'stateful'):
+        suites[plan_suite] = dev_manifest
+    for suite, path in suites.items():
+        if path is None:
+            errors.append(f'{suite}: supply a physically Dev-only --dev-manifest for this plan')
+            continue
+        if suite == 'upstream' and upstream_root is None:
+            errors.append('upstream: --upstream-root must contain the pinned archives and reference repositories')
+            continue
+        path = ROOT / path
+        try:
+            private_tasks = _read_dev_manifest(obs, path)
+            digest = obs.manifest_digests[path.resolve()]
+            if suite in public_manifests:
+                public_path = ROOT / public_manifests[suite]
+                public = _read_dev_manifest(obs, public_path)
+                private_only = {'grade', 'functional_grade', 'constraint_grade'}
+                if public != [{k: v for k, v in task.items() if k not in private_only} for task in private_tasks]:
+                    raise ValueError('public and private fixture bodies or task order differ')
+                modes = ('external_local', 'inline')
+                acceptable_digests = {digest, obs.manifest_digests[public_path.resolve()]}
+                if suite == plan_suite and (plan['grade_mode'] == 'external_local'
+                                            or plan['fixtures_sha256'] != digest):
+                    acceptable_digests = {obs.manifest_digests[public_path.resolve()]}
+                    if plan['private_manifest_sha256'] != digest:
+                        raise ValueError('plan must bind the verified private manifest digest')
+            else:
+                modes = ('inline',)
+                acceptable_digests = {digest}
+            if suite == 'recovery':
+                private_tasks = [run_mod.recovery_fixture(private_tasks)]
+                acceptable_digests = {plan_mod.sha256_bytes(json.dumps(private_tasks, sort_keys=True).encode())}
+            if suite in run_mod.PINNED_PROJECT_SUITES:
+                files = run_mod.project_files(ROOT)
+                private_tasks = [run_mod.pinned_fixture(task, files) for task in private_tasks]
+            if suite == 'upstream':
+                private_tasks = [{**task, 'files': run_mod.upstream_files(task, upstream_root)} for task in private_tasks]
+            if suite == 'compaction':
+                private_tasks = [compaction_fixture(task) for task in private_tasks]
+            plan_tasks = ([stateful_trial.task_fixture(task) for task in private_tasks]
+                          if suite in run_mod.STATEFUL_SUITES else private_tasks)
+            if suite == plan_suite and (
+                plan['fixtures_sha256'] not in acceptable_digests
+                or plan['task_ids'] != [t['id'] for t in private_tasks]
+                or plan['task_fingerprints'] != {t['id']: plan_mod.task_fingerprint(t) for t in plan_tasks}
+                or plan['grade_mode'] not in modes
+            ):
+                raise ValueError('plan does not match the Dev fixtures and grade mode tested by admission')
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as err:
+            errors.append(f'{suite}: {err}')
+            continue
+        for task in private_tasks:
+            for mode in modes:
+                name = f'{suite}/{task["id"]}/{mode}'
+                try:
+                    evidence[name] = verify_dev_task(suite, task, mode=mode, upstream_root=upstream_root)
+                except (AssertionError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as err:
+                    errors.append(f'{name}: {err}')
+
     proc = obs.run_local([
-        sys.executable, '-B', '-m', 'unittest',
-        'tests.test_medium_dev',
-        'tests.test_v3_fixtures.V3FixturesAndMutantsTests.test_medium_dev_graders_kill_all_twelve_mutants_individually',
+        sys.executable, '-B', '-m', 'unittest', '-v',
+        'tests.test_v3_local_grades.V3LocalGradeTests.test_process_isolation_and_grader_faults',
         'tests.test_review3_reentry.Review3ReentryTests.test_public_runner_submit_and_local_grade_roundtrip',
         'tests.test_review3_reentry.Review3ReentryTests.test_public_resume_after_edit_submits_without_keyerror_and_grades_privately',
-        '-v',
     ], timeout=90)
     tail = (proc.stderr or proc.stdout).strip().splitlines()[-3:]
-    return proc.returncode == 0, {'returncode': proc.returncode, 'summary_tail': tail}
+    return not errors and proc.returncode == 0, {
+        'cases': evidence, 'errors': errors, 'returncode': proc.returncode, 'summary_tail': tail,
+    }
 
 
 def _gate_contracts_and_pytest_collection(obs: _AuditObserver) -> tuple[bool, dict[str, Any]]:
@@ -313,13 +416,19 @@ def run_admission(
     plan_path: Path | None = None,
     require_docker: bool = False,
     skip_unit_tests: bool = False,
+    dev_manifest: Path | None = None,
+    upstream_root: Path | None = None,
 ) -> dict[str, Any]:
     """Run all 7 offline Dev-only admission gates and return an auditable receipt."""
     obs = _AuditObserver()
+    plan = plan_mod.load_plan(plan_path) if plan_path else None
+    dev_manifest = dev_manifest.resolve() if dev_manifest else None
     gate_fns = [
         ('dev_isolation', lambda: _gate_dev_isolation(obs)),
         ('docker_image_isolation', lambda: _gate_docker_image_isolation(obs, require_docker=require_docker)),
-        ('dev_fixtures_and_mutants', lambda: _gate_dev_fixtures_and_mutants(obs)),
+        ('dev_fixtures_and_mutants', lambda: _gate_dev_fixtures_and_mutants(
+            obs, plan=plan, dev_manifest=dev_manifest, upstream_root=upstream_root,
+        )),
         ('contracts_and_pytest_collection', lambda: _gate_contracts_and_pytest_collection(obs)),
         ('fault_injection_and_plan', lambda: _gate_fault_injection_and_plan(obs, plan_path=plan_path)),
         ('dev_unit_tests', lambda: _gate_dev_unit_tests(obs, skip_unit_tests=skip_unit_tests)),
@@ -358,11 +467,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--output', type=Path, default=None, help='Write admission.json receipt to this path')
     parser.add_argument('--require-docker', action='store_true', help='Require local pi-reins-runner:v3 and pi-reins-grader:v3 image checks')
     parser.add_argument('--skip-unit-tests', action='store_true', help='Skip unit test gate (marks admitted=false)')
+    parser.add_argument('--dev-manifest', type=Path, help='Physically Dev-only manifest for a plan from a split suite')
+    parser.add_argument('--upstream-root', type=Path, help='Pinned upstream archives and reference repositories')
     args = parser.parse_args(argv)
     receipt = run_admission(
         plan_path=args.plan,
         require_docker=args.require_docker,
         skip_unit_tests=args.skip_unit_tests,
+        dev_manifest=args.dev_manifest,
+        upstream_root=args.upstream_root,
     )
     rendered = json.dumps(receipt, indent=2, sort_keys=True) + '\n'
     if args.output is not None:

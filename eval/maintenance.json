@@ -14,7 +14,7 @@
       "billing/export.py"
     ],
     "visible": "from billing.export import render_total\nassert render_total([(1, '0.005'), (1, '0.005')]) == '0.01'",
-    "grade": "from billing.rates import total_cents\nassert total_cents(iter([(1, '0.004'), (1, '0.004')])) == 1\nassert total_cents([(1, '-0.005')]) == -1\nassert total_cents([(1, '90071992547409.93')]) == 9007199254740993\nassert render_total([(1, '-0.005')]) == '-0.01'\nassert render_total([(1, '-0.001')]) == '0.00'\nassert render_total([(2, '0.1')]) == '0.20'\nassert render_total([]) == '0.00'",
+    "grade": "from billing.export import render_total\nfrom billing.rates import total_cents\nassert total_cents(iter([(1, '0.004'), (1, '0.004')])) == 1\nassert total_cents([(1, '-0.005')]) == -1\nassert total_cents([(1, '90071992547409.93')]) == 9007199254740993\nassert render_total([(1, '-0.005')]) == '-0.01'\nassert render_total([(1, '-0.001')]) == '0.00'\nassert render_total([(2, '0.1')]) == '0.20'\nassert render_total([]) == '0.00'",
     "fixture_version": 3,
     "difficulty_band": "easy_medium",
     "evaluation_role": "regression_and_discrimination",
@@ -40,7 +40,7 @@
       "catalog/service.py"
     ],
     "visible": "from catalog.service import quantities\nassert quantities('sku,quantity\\n\"a,b\",2\\n\"a,b\",3\\n') == {'a,b': 5}",
-    "grade": "assert list(quantities('sku,quantity\\r\\n z , 0 \\r\\n\\r\\n a ,01\\r\\n z,2\\r\\n').items()) == [('z', 2), ('a', 1)]\nassert quantities('sku,quantity\\nempty,0') == {'empty': 0}\nassert quantities('sku,quantity\\n') == {}\nfor malformed in ('sku,quantity\\nx', 'sku,quantity\\n,1', 'sku,quantity\\nx,-1', 'sku,quantity\\nx,1,2', 'sku,quantity\\nx,\u00b2', 'sku,quantity\\nx,+1'):\n    try:\n        quantities(malformed)\n    except ValueError:\n        pass\n    else:\n        raise AssertionError(malformed)",
+    "grade": "from catalog.service import quantities\nassert list(quantities('sku,quantity\\r\\n z , 0 \\r\\n\\r\\n a ,01\\r\\n z,2\\r\\n').items()) == [('z', 2), ('a', 1)]\nassert quantities('sku,quantity\\nempty,0') == {'empty': 0}\nassert quantities('sku,quantity\\n') == {}\nfor malformed in ('sku,quantity\\nx', 'sku,quantity\\n,1', 'sku,quantity\\nx,-1', 'sku,quantity\\nx,1,2', 'sku,quantity\\nx,²', 'sku,quantity\\nx,+1'):\n    try:\n        quantities(malformed)\n    except ValueError:\n        pass\n    else:\n        raise AssertionError(malformed)",
     "fixture_version": 3,
     "difficulty_band": "easy_medium",
     "evaluation_role": "regression_and_discrimination",
@@ -66,7 +66,7 @@
       "booking/calendar.py"
     ],
     "visible": "from booking.calendar import free_minutes\nassert free_minutes([(3, 6), (5, 7)], 4, 8) == 1",
-    "grade": "from booking.windows import busy\nassert busy(iter([(5, 7), (1, 5), (2, 3), (9, 10)])) == [(1, 7), (9, 10)]\nassert busy(iter(())) == []\nassert free_minutes(iter([(-2, 2), (3, 5), (8, 15)]), 0, 10) == 4\nassert free_minutes([(50, 51)], 0, 10) == 10\nassert free_minutes([(0, 10)], 5, 5) == 0\ntry:\n    free_minutes([], 7, 6)\nexcept ValueError:\n    pass\nelse:\n    raise AssertionError('inverted window')"
+    "grade": "from booking.calendar import free_minutes\nfrom booking.windows import busy\nassert busy(iter([(5, 7), (1, 5), (2, 3), (9, 10)])) == [(1, 7), (9, 10)]\nassert busy(iter(())) == []\nassert free_minutes(iter([(-2, 2), (3, 5), (8, 15)]), 0, 10) == 4\nassert free_minutes([(50, 51)], 0, 10) == 10\nassert free_minutes([(0, 10)], 5, 5) == 0\ntry:\n    free_minutes([], 7, 6)\nexcept ValueError:\n    pass\nelse:\n    raise AssertionError('inverted window')"
   },
   {
     "id": "reading-progress",
@@ -83,7 +83,7 @@
       "reading/export.py"
     ],
     "visible": "from reading.export import render\nassert render([('Lee', 'one', 5), ('Lee', 'one', 3)]) == 'reader,pages\\nLee,5\\n'",
-    "grade": "from reading.progress import totals\nassert totals(iter([('Z', 'A', 4), ('A', 'A', 0), ('Z', 'A', 6), ('Z', 'B', 3)])) == {'Z': 9, 'A': 0}\nassert render(iter([('Z', 'A', 4), ('A,\"B\"', 'A', 3)])) == 'reader,pages\\n\"A,\"\"B\"\"\",3\\nZ,4\\n'\nassert render([]) == 'reader,pages\\n'\ntry:\n    totals([('A', 'B', -1)])\nexcept ValueError:\n    pass\nelse:\n    raise AssertionError('negative page')"
+    "grade": "from reading.export import render\nfrom reading.progress import totals\nassert totals(iter([('Z', 'A', 4), ('A', 'A', 0), ('Z', 'A', 6), ('Z', 'B', 3)])) == {'Z': 9, 'A': 0}\nassert render(iter([('Z', 'A', 4), ('A,\"B\"', 'A', 3)])) == 'reader,pages\\n\"A,\"\"B\"\"\",3\\nZ,4\\n'\nassert render([]) == 'reader,pages\\n'\ntry:\n    totals([('A', 'B', -1)])\nexcept ValueError:\n    pass\nelse:\n    raise AssertionError('negative page')"
   },
   {
     "id": "invoice-reconcile",

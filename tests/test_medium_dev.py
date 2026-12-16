@@ -1,7 +1,6 @@
 import json
 from pathlib import Path
 import sys
-import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'eval'))
@@ -612,15 +611,8 @@ class MediumDevTests(unittest.TestCase):
         tasks = json.loads(run.SUITES['medium-dev'].read_text(encoding='utf-8'))
         self.assertEqual(len(tasks), 4)
         self.assertTrue(all(t['split'] == 'dev' for t in tasks))
-        with tempfile.TemporaryDirectory() as folder:
-            env = run.clean_env(folder)
-            for task in tasks:
-                work = Path(folder) / task['id']
-                work.mkdir()
-                snap = run.prepare(work, task)
-                # Starter must fail independent grader
-                self.assertEqual(run.grade(work, task, snap, env), 'grade_failed', task['id'])
-                # Reference must pass with zero scope violation
-                for rel, content in MEDIUM_REFERENCES[task['id']].items():
-                    (work / rel).write_text(content, encoding='utf-8')
-                self.assertEqual(run.grade(work, task, snap, env), 'pass', task['id'])
+        from tests.test_v3_local_grades import verify_dev_task
+
+        for task in tasks:
+            with self.subTest(task=task['id']):
+                verify_dev_task('medium-dev', task, mode='external_local')
