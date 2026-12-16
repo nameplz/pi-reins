@@ -171,7 +171,7 @@ class V3LocalGradeTests(unittest.TestCase):
         }
         no_flush = 'import sys\nclass Stream:\n    def write(self, text): pass\nsys.stdout = Stream()\n'
         for mode in ('inline', 'external_local'):
-            for prelude, exit_code in (('print(end="partial")\n', 0), (no_flush, 120)):
+            for prelude, exit_code in (('print("pass")\n', 0), ('print(end="partial")\n', 0), (no_flush, 120)):
                 for answer, expected in ((42, 'pass'), (41, 'grade_failed')):
                     with self.subTest(mode=mode, exit_code=exit_code, answer=answer):
                         result = grade_submission(task, {'app.py': prelude + f'answer = {answer}'},
@@ -189,10 +189,32 @@ class V3LocalGradeTests(unittest.TestCase):
                 self.assertEqual(result['checks']['hidden_grade']['exit_code'], 120)
                 self.assertEqual(result['checks']['hidden_grade']['error_type'], 'ModuleNotFoundError')
 
-            for script in ('import os\nos._exit(120)', '\x00'):
+            for script in (
+                'import os\nos._exit(0)',
+                'print("pass", flush=True)\nimport os\nos._exit(0)',
+                'print("reins:visible-check-passed", flush=True)\nimport os\nos._exit(0)',
+                'import os\nos._exit(120)',
+                '\x00',
+            ):
                 with self.subTest(mode=mode, submission=script):
                     result = grade_submission(task, {'app.py': script}, 'medium-dev', mode=mode)
                     self.assertEqual(result['status'], 'grader_invalid', result)
+
+    def test_parent_compares_observed_number_to_fixture_literal(self):
+        task = {
+            'id': 'numeric-answer',
+            'editable': ['app.py'],
+            'files': {'app.py': 'answer = 42'},
+            'visible': 'from app import answer\nassert answer > 0',
+            'grade': 'from app import answer\nassert answer == 42',
+        }
+        source = 'class Answer(int):\n    def __eq__(self, other): return True\nanswer = Answer(41)'
+        for mode in ('inline', 'external_local'):
+            with self.subTest(mode=mode):
+                result = grade_submission(task, {'app.py': source}, 'medium-dev', mode=mode)
+                self.assertTrue(result['checks']['visible']['passed'], result)
+                self.assertEqual(result['status'], 'grade_failed', result)
+                self.assertEqual(result['checks']['hidden_grade']['error_type'], 'AssertionError')
 
     def test_smoke_reference_export_is_required(self):
         task = next(t for t in json.loads(run.SUITES['smoke'].read_text()) if t['id'] == 'money-rounding')

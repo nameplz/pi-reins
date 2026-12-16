@@ -5,9 +5,10 @@ from __future__ import annotations
 import ast
 import errno
 import hashlib
+import json
+import operator
 import os
 from pathlib import Path, PurePosixPath
-import secrets
 import stat
 import sys
 import tempfile
@@ -489,88 +490,187 @@ def build_scoring_copy(
 
 
 def _default_run_cmd(argv: list[str], cwd: Path, env: dict[str, str], seconds: int) -> tuple[str, int | None, bytes]:
+    import signal
+    import subprocess
+    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        try:
+            out, _ = process.communicate(timeout=seconds)
+            return 'exited', process.returncode, out
+        except subprocess.TimeoutExpired:
+            # The probe interpreter belongs to the supervisor's process group.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.communicate()
+            return 'timeout', None, b''
+
+
+def _exception_details(error):
+    files = []
+    frame = error.__traceback__
+    while frame:
+        files.append(frame.tb_frame.f_code.co_filename)
+        frame = frame.tb_next
+    if isinstance(error, SyntaxError) and error.filename:
+        files.append(error.filename)
+    if isinstance(error, ImportError):
+        if error.path:
+            files.append(error.path)
+        elif error.name:
+            module = error.name.replace('.', '/')
+            paths = (module + '.py', module + '/__init__.py')
+            files.extend(paths)
+            files.extend(os.path.join('src', path) for path in paths)
+    if isinstance(error, OSError) and isinstance(error.filename, (str, bytes)):
+        files.append(os.fsdecode(error.filename))
+    return [type(error).__name__, isinstance(error, (NameError, ImportError, SyntaxError, OSError)),
+            error.name if isinstance(error, NameError) else None, [os.path.relpath(p) for p in files]]
+
+
+def _probe_child(fd):
+    """Execute requests in one namespace. Only the control socket carries observations."""
+    import socket
+    sys.path.insert(0, '.')
+    namespace = {'__name__': '__main__'}
+    with socket.socket(fileno=fd) as sock, sock.makefile('rb') as requests:
+        for line in requests:
+            index, mode, source = json.loads(line)
+            try:
+                if mode == 'exec':
+                    exec(compile(source, '<reins check>', 'exec', dont_inherit=True), namespace)
+                    value = None
+                else:
+                    value = eval(compile(source, '<reins check>', 'eval', dont_inherit=True), namespace)
+                    if mode == 'truth':
+                        value = bool(value)
+                    elif not _json_value(value):
+                        raise TypeError('unsupported observation type')
+                encoded = json.dumps([index, value, None])
+            except BaseException as error:
+                sock.sendall(json.dumps([index, None, _exception_details(error)]).encode() + b'\n')
+                sys.exit(1)
+            sock.sendall(encoded.encode() + b'\n')
+
+
+def _json_value(value):
+    """Avoid silently changing tuples to lists or numeric dictionary keys to strings."""
+    if isinstance(value, list):
+        return all(_json_value(item) for item in value)
+    if isinstance(value, dict):
+        return all(isinstance(key, str) and _json_value(item) for key, item in value.items())
+    return value is None or isinstance(value, (str, int, float, bool))
+
+
+def _assertions(test):
+    """Keep literal expectations in the supervisor. Preserve short-circuit order."""
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        for part in test.values:
+            yield from _assertions(part)
+        return
+    comparisons = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt,
+                   ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge}
+    if isinstance(test, ast.Compare) and len(test.ops) == 1 and type(test.ops[0]) in comparisons:
+        try:
+            expected = ast.literal_eval(test.comparators[0])
+            if _json_value(expected):
+                yield 'value', test.left, comparisons[type(test.ops[0])], expected
+                return
+        except (ValueError, TypeError):
+            pass
+    yield 'truth', test, operator.is_, True
+
+
+def _requests(tree):
+    for statement in tree.body:
+        if isinstance(statement, ast.Assert):
+            yield from _assertions(statement.test)
+        else:
+            yield 'exec', statement, operator.is_, None
+
+
+def _check_responses(sock, tree, editable, exports):
+    with sock.makefile('rb') as responses:
+        for index, (mode, node, compare, expected) in enumerate(_requests(tree)):
+            request = [index, mode, ast.unparse(node)]
+            sock.sendall(json.dumps(request).encode() + b'\n')
+            line = responses.readline(MAX_WORKSPACE_BYTES)
+            if not line.endswith(b'\n'):
+                return 'grader_invalid', None
+            reply = json.loads(line)
+            if not isinstance(reply, list) or len(reply) != 3:
+                return 'grader_invalid', None
+            sequence, value, error = reply
+            if type(sequence) is not int or sequence != index:
+                return 'grader_invalid', None
+            if error is not None:
+                kind, ambiguous, name, files = error
+                if (not isinstance(kind, str) or not kind.isidentifier() or type(ambiguous) is not bool
+                        or not isinstance(files, list) or not all(isinstance(path, str) for path in files)):
+                    return 'grader_invalid', None
+                failed = not ambiguous or name in exports or any(path in editable for path in files)
+                return ('fail' if failed else 'grader_invalid'), kind
+            try:
+                if not compare(value, expected):
+                    return 'fail', 'AssertionError'
+            except TypeError:
+                return 'fail', 'TypeError'
+    return 'pass', None
+
+
+def _supervise(script, editable, exports):
+    """Run isolated from the scoring directory's imports and own the only verdict stream."""
+    import socket
     import subprocess
     try:
-        completed = subprocess.run(
-            argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=seconds,
-        )
-        return 'exited', completed.returncode, completed.stdout
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout if isinstance(exc.stdout, bytes) else b''
-        return 'timeout', None, out
+        tree = ast.parse(script)
+        compile(tree, '<reins check>', 'exec', dont_inherit=True)
+    except SyntaxError:
+        return 'grader_invalid', 'SyntaxError', 1
+    parent, child = socket.socketpair()
+    with parent, child:
+        argv = [sys.executable, '-I', '-S', '-B', __file__, '--child', str(child.fileno())]
+        with subprocess.Popen(argv, pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
+            child.close()
+            try:
+                status, error = _check_responses(parent, tree, editable, exports)
+            except (OSError, ValueError, TypeError, RecursionError):
+                status, error = 'grader_invalid', None
+            finally:
+                parent.close()
+            code = process.wait()
+    if status == 'pass' and code not in (0, 120):
+        status = 'grader_invalid'
+    return status, error, code
 
 
 def run_python_check(script, directory, env, seconds, executor, *, editable, exports=(), required_marker=None):
-    """Run a trusted probe and return its verdict without exporting check output."""
-    marker = secrets.token_hex(16)
-    marker_fields = ()
+    """Only the supervisor returns a verdict. The submission has no pass token."""
+    marker_present = required_marker is None
     if required_marker is not None:
         body, _, trailer = script.rstrip().rpartition('\n')
         if trailer in (f'print({required_marker!r})', f'print("{required_marker}")'):
-            # Move the trusted fixture trailer to the verdict record. Ignore marker text in submission output.
             script = body + '\n'
-            marker_fields = (required_marker,)
-    wrapped = f"""
-def _reins_check():
-    import os
-    import sys
-
-    sys.path.insert(0, ".")
-    # Keep the verdict on the original output stream if a submission redirects sys.stdout.
-    report = os.fdopen(os.dup(1), "w")
-    editable = {sorted(editable)!r}
+            marker_present = True
+    args = json.dumps([script, sorted(editable), exports])
+    argv = [sys.executable, '-I', '-S', '-B', str(Path(__file__).resolve()), '--supervise', args]
     try:
-        exec(compile({script!r}, "<reins check>", "exec"), globals())
-    except BaseException as error:
-        files = []
-        frame = error.__traceback__
-        while frame:
-            files.append(frame.tb_frame.f_code.co_filename)
-            frame = frame.tb_next
-        if isinstance(error, SyntaxError) and error.filename:
-            files.append(error.filename)
-        if isinstance(error, ImportError):
-            if error.path:
-                files.append(error.path)
-            elif error.name:
-                module = error.name.replace(".", "/")
-                module_paths = (module + ".py", module + "/__init__.py")
-                files.extend(module_paths)
-                files.extend(os.path.join("src", path) for path in module_paths)
-        if isinstance(error, OSError) and isinstance(error.filename, (str, bytes)):
-            files.append(os.fsdecode(error.filename))
-        failed = not isinstance(error, (NameError, ImportError, SyntaxError, OSError))
-        failed = failed or (isinstance(error, NameError) and error.name in {exports!r})
-        failed = failed or any(os.path.relpath(path) in editable for path in files)
-        verdict = "fail" if failed else "invalid"
-        print("\\n" + {marker!r}, verdict, type(error).__name__, file=report, flush=True)
-        sys.exit(1)
-    print("\\n" + {marker!r}, "pass", *{marker_fields!r}, file=report, flush=True)
-
-_reins_check()
-"""
-    try:
-        outcome, code, out = executor([sys.executable, '-I', '-S', '-B', '-c', wrapped], directory, env, seconds)
+        outcome, code, out = executor(argv, directory, env, seconds)
     except OSError:
         outcome, code, out = 'launch_error', None, b''
-    lines = out.decode('utf-8', errors='replace').splitlines()
-    records = [line.split() for line in lines if line.startswith(marker + ' ')]
-    expected_pass = [marker, 'pass'] if required_marker is None else [marker, 'pass', required_marker]
-    error_type = None
-    # An abrupt exit, or a source NUL that Python rejects without a file location, can leave no attributable failure.
     status = 'grader_timeout' if outcome == 'timeout' else 'grader_invalid'
-    # CPython can exit 120 when shutdown cannot flush a stream after writing the verdict.
-    if outcome == 'exited' and code in (0, 1, 120) and len(records) == 1:
-        record = records[0]
-        if record == expected_pass:
-            status = 'pass'
-        elif record == [marker, 'pass']:
-            status = 'fail'
-        elif len(record) == 3 and record[1] in ('fail', 'invalid'):
-            error_type = record[2]
-            if record[1] == 'fail':
-                status = 'fail'
+    error_type = None
+    if outcome == 'exited' and code == 0:
+        try:
+            verdict, error, child_code = json.loads(out)
+            if verdict in ('pass', 'fail', 'grader_invalid') and type(child_code) is int:
+                status, error_type, code = verdict, error, child_code
+        except (ValueError, TypeError):
+            pass
+    if status == 'pass' and not marker_present:
+        status = 'fail'
     return status, {
         'passed': status == 'pass', 'outcome': outcome, 'exit_code': code,
         'infra_error': status if status.startswith('grader_') else None,
@@ -746,3 +846,10 @@ def grade_local(
         'checks': checks,
         'workspace': ws_diff,
     }
+
+
+if __name__ == '__main__':
+    if sys.argv[1] == '--child':
+        _probe_child(int(sys.argv[2]))
+    elif sys.argv[1] == '--supervise':
+        print(json.dumps(_supervise(*json.loads(sys.argv[2]))))
