@@ -215,7 +215,7 @@ def main():
             with_bash = [flag for flag in common if flag != '--no-tools']
             tool_metrics = summarize(cli(*with_bash, '--tools', 'bash', '--', 'Run the stub check.'))
             assert tool_metrics['complete'] and tool_metrics['tool_calls'] == 1, tool_metrics
-            assert tool_metrics['visible_check_calls_exact'] == 0, tool_metrics
+            assert tool_metrics['visible_check_calls_exact'] == 1, tool_metrics
             assert tool_metrics['visible_check_pass_markers'] == 1, tool_metrics
             assert len(requests) == 7
 
@@ -238,7 +238,7 @@ def main():
                     'files': {'calc/__init__.py': '', 'calc/core.py': 'def double(n):\n    return n\n',
                               'calc/render.py': 'def render(n):\n    return n\n'},
                     'visible': 'from calc.render import render\nassert render(2) == "4"',
-                    'grade': 'assert render(0) == "0" and render(-2) == "-4"'}
+                    'grade': 'from calc.render import render\nassert render(0) == "0" and render(-2) == "-4"'}
             row = run_one(pi, agent, 'smoke/stub', 'off', 20, task, 'template', 1, root, clean_env(home))
             assert row['status'] == 'pass' and row['metrics']['visible_check_pass_markers'] == 1, row
             assert len(requests) == 13

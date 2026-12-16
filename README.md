@@ -73,11 +73,11 @@ The evaluation code needs Python 3.10 or later on macOS or Linux, and has no Pyt
 | `npm run test:catalog` | Downloads Pi's public model catalog without credentials or model calls |
 | `npm pack --dry-run --json` | Lists the files in the npm archive |
 
-None of these commands needs a subscription. `npm run test:pi` currently stops at a check-count assertion in `tests/pi_smoke.py` that does not match the v3 metrics code.
+None of these commands needs a subscription.
 
 To summarize a results file, run `python3 eval/report.py <results.jsonl> --attempts <attempts.jsonl>`. Add `--legacy` for files recorded before v3.
 
-Live runs use your model subscription and let the model run shell commands. Run them only in a disposable, isolated environment. The [evaluation protocol](docs/evaluation.md) covers the Docker setup, but its `eval/run.py` examples predate v3. Live runs now also require an `--admission` receipt from `eval/admission.py`, as described in the [v3 notes](docs/benchmark-v3-spec-implementation.md).
+Live runs use your model subscription and let the model run shell commands. Run them only in a disposable, isolated environment. The [evaluation protocol](docs/evaluation.md) gives the commands for planning, running, and grading a live comparison in Docker.
 
 ## Documentation
 
