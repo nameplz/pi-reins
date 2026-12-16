@@ -54,4 +54,4 @@ The fresh isolated OAuth login was verified and all eight live runs completed. P
 - Runner SHA-256: `dbb2f972b186d81b18826c977ec138c575a3a498708dc9700a786d277bce8347`
 - Fixture SHA-256: `9b84e11e084efec2a3520b7e32d1ad561a1573a835b0e1fcaa790c45b9997b2d`
 - Template SHA-256: `edf7a2f2c864636604b108bb20284f25d8cdf10f297e0bb230c1a3f54c61db4c`
-- Local aggregate records: `.reins/maintenance-dev.jsonl` (ignored by Git); `python3 eval/report.py .reins/maintenance-dev.jsonl` reproduces the gate.
+- Local aggregate records: `.reins/maintenance-dev.jsonl` (ignored by Git); The original checkout reproduces the gate. On this checkout, use `python3 eval/report.py --legacy .reins/maintenance-dev.jsonl` for read-only analysis.

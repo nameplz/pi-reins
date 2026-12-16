@@ -10,6 +10,18 @@ A preliminary unquoted multiline template invocation normalized the whitespace i
 
 [Crash and compaction probes](runtime-baseline.md) reproduce two stock runtime behaviors offline and describe the separate, gated live compaction fixture.
 
+## Current v3 grading and admission
+
+For local suites, the grader runs the immutable visible check and each hidden check in its own Python process (`-I -S -B`) and scoring copy. This also applies to the phase-one and constraint checks on stateful tasks. Each check starts from trusted fixture files and the same verified editable bytes from the submission. A check defines or imports its own test setup. The grader measures submission scope separately and records changes made during the probes on their copies.
+
+- A failed behavioral check, malformed submission output such as invalid JSON, or an exception attributable to editable code is a submission failure (`grade_failed` when scope passes). If a probe looks for a public function defined by the starter `solution.py` and the submission removed or renamed it, that also fails the submission. A disallowed deletion or other scope breach yields `scope_violation` when the submission is gradable.
+- A `NameError`, `ImportError`, `SyntaxError`, or `OSError` that the grader cannot attribute to editable code, an editable path, or a missing starter function yields `grader_invalid`. An abrupt process exit or a NUL byte rejected without a source location can also leave the grader unable to attribute a failure. A probe that exceeds its time limit yields `grader_timeout`. These rows have no functional verdict.
+- `--resume <prior.jsonl>` validates the plan and retains completed rows, including `grade_failed` and `scope_violation`, so those submissions do not get another model attempt. For submission-based grading, valid tarballs behind `submitted`, `grader_invalid`, and `grader_timeout` are kept for offline grading. Without a tarball, an inline grader fault can leave a slot eligible to run again if resuming from metrics alone. Keep the attempt ledger and pass `--resume-attempts <prior.attempts.jsonl>` to carry prior attempts and retry caps forward. A corrupt tarball stops resume unless explicitly quarantined.
+
+Live execution requires an admission receipt bound to the exact Dev plan. The fixture gate checks that each local reference passes, the starter fails as expected, and known wrong implementations fail. The default checks cover `medium-dev`, `resume-after-edit`, `project`, `project-long`, `recovery`, and `compaction`. For `smoke`, `maintenance`, and `stateful` plans, pass the same Dev-only projection to `run.py --manifest` and `admission.py --dev-manifest`. Admission does not open their mixed manifests.
+
+For `upstream`, supply `--upstream-root` to admission with the pinned archives and reference repositories listed in the [project baseline](project-baseline.md#reproduce-the-follow-ups). Supply the pinned archive directory to the planner and runner as well. Without an upstream root, the receipt lists the suite in `unverified_suites` and cannot admit an upstream plan. SWE-bench and Terminal-Bench plans return `admitted: false` because those suites have no Docker-backed reference verification in this admission gate. Static contract checks and optional Docker image checks do not satisfy that requirement.
+
 ## Docker pilot environment
 
 Use a local Docker Engine and Compose with support for `gw_priority` and isolated internal bridges. The runner image contains only the public fixtures for `medium-dev` and `resume-after-edit`. It has no graders, so the runner packs each workspace as a tar file and a separate container without credentials or network grades it. The example below compares stock Pi with the template on `medium-dev` and schedules 16 agent runs. Run every command from the repository root.
@@ -89,11 +101,15 @@ chmod 700 "$PROFILE"
 PI_CODING_AGENT_DIR="$PROFILE" pi auth login openai
 PI_CODING_AGENT_DIR="$PROFILE" pi --list-models
 mkdir -p .reins
+python3 -c 'import json; from pathlib import Path; print(json.dumps([t for t in json.loads(Path("eval/tasks.json").read_text()) if t["split"] == "dev"]))' \
+  > .reins/smoke-dev.json
 python3 eval/run.py --plan-only --plan-out .reins/plan.json \
   --model 'openai/REPLACE-WITH-EXACT-ID' --thinking medium --suite smoke \
-  --split dev --repeats 2
-python3 eval/admission.py --plan .reins/plan.json --output .reins/admission.json
+  --split dev --repeats 2 --manifest .reins/smoke-dev.json
+python3 eval/admission.py --plan .reins/plan.json --dev-manifest .reins/smoke-dev.json \
+  --output .reins/admission.json
 python3 eval/run.py --plan .reins/plan.json --admission .reins/admission.json \
+  --manifest .reins/smoke-dev.json \
   --agent-dir "$PROFILE" --output .reins/dev.jsonl --confirm-isolated-and-authorized
 PI_CODING_AGENT_DIR="$PROFILE" pi auth logout openai
 ```
@@ -105,7 +121,7 @@ The `smoke` suite has two dev and two holdout tasks, and `maintenance` has four 
 ## How to interpret
 
 - Compare pairs within each task/repetition. Both arms get the same task fixture, tools, model, requested reasoning level, runtime and clean settings, with fresh workspaces and no retained sessions. Order alternates by task and repetition. “Stock” here means unmodified Pi with extension/skill/template discovery, project context and MCP disabled; do not compare against an existing personalized profile.
-- Independent pass means Pi completed and a trusted grader observed the expected behavior without changes outside the fixture's explicit editable paths in the task directory. The original scope is checked before and after grading. The grader is not tamper-proof inside the guest. Other statuses include scope violation, grade failure, Pi failure, timeout, invalid output and stream limit; never silently discard failed/partial pairs.
-- Report functional success and scope violations first. Report median agent-only time, tool calls, retries and compactions, with original run counts. The metrics count a completion marker from the visible check when it appears in a successful Bash result. They also count calls that run `check.py` with a trusted Python launcher and safe flags, such as `python3 -B ./check.py`. The marker can miss redirected or truncated output, does not score final claims, and is not a tamper-proof attestation. The first pilot used exact matching only. Report provider-reported assistant-message token fields separately. Missing/ambiguous values are null; totals exclude external and compaction usage and cannot measure plan burn.
-- Candidate gate: `eval/report.py` reports missing data and incomplete pairs instead of dropping them. Advance beyond dev only if all planned runs are scored, there are at least two paired verification wins (among pairs where both solutions pass), no verification losses, no paired functional regression, and no candidate scope violation. A >20% increase in median runtime or total reported assistant-message tokens, or missing token data, calls for review instead of progression. The same gate applies to holdout with the template unchanged. Passing this pilot gate is not evidence for enabling the feature by default; consider representative external maintenance tasks before a default change.
+- A strict pass means the required independent checks passed and the submission respected the fixture's edit scope. Report functional and scope results separately, including pairs with runtime or grader faults. Run model-written code only inside the disposable OS boundary.
+- Report functional success and scope violations with the original run counts, then timing, tool calls, retries and compactions. A verified visible self-check needs a recognized invocation, the pass marker in its output, and successful tool evidence. Pi uses a non-contradictory successful Bash result. Codex requires a matching command start and a structured zero exit code. Redirected or truncated output can leave a successful self-check unverified. Use independent grades to measure correctness. Report token coverage alongside cost, since missing fields can leave only a lower bound and list-price estimates do not measure subscription quota. [Comparison design](v3-comparison-design.md)
+- The original template pilot required two paired verification wins among successful pairs, no verification losses, no paired functional regression, and no candidate scope violation. A >20% increase in runtime or reported tokens called for review. Those thresholds describe the pilot decision rule. Current live admission is Dev-only, and the report marks incomplete pairs. [Pilot results](pilot-results.md)
 - For a later independent review of final reports, collect only a preapproved, sanitized sample in a disposable environment. The offline smoke also closes and restarts Pi, opens the same persisted session via `--session`, and confirms the resumed provider request contains the previous user and assistant messages. A separate loopback smoke aborts an active Bash call through the public RPC interface, confirms earlier work survives and the rest of the command does not run, and then resumes the session in a new Pi process. This covers orderly cancellation. The separate [runtime probes](runtime-baseline.md) cover abrupt process death and manual compaction mechanics, not GPT maintaining intent on a long task. When changing Pi version or GPT model, repeat the package smoke test and rerun the same comparison; do not pool model changes into the effect of the template.

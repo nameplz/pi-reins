@@ -1,5 +1,7 @@
 # Benchmark v2: external task admission
 
+This is a historical admission record. The current admission command rejects SWE-bench and Terminal-Bench plans pending Docker-backed reference verification. [Current evaluation protocol](evaluation.md#current-v3-grading-and-admission)
+
 The public manifests contain **five dev and two holdout tasks for Track 1** and **two dev and two holdout tasks for Track 2** with initial workspace SHA-256 pins. All eleven were checked offline: each starter failed the intended graded behavior, and each reference passed the same grading protocol. These are **adapted subsets**, not official SWE-bench or Terminal-Bench leaderboard runs. Raw archives, original dataset rows, verifiers, and reference fixes are local, ignored artifacts under `.reins/v2/`; they are not shipped with Pi or staged in the OAuth runner. Holdout was exercised only for offline admission, not by an agent.
 
 ## Track 1 — SWE-bench Verified

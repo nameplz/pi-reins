@@ -15,7 +15,9 @@ The documented [compaction behavior](https://github.com/earendil-works/pi/blob/m
 
 Loopback regressions show that the hint is absent before compaction, absent from the summarization request, present after reopening a compacted session with long output, and absent on later unrelated runs and when the compacted result was short. A separate scripted run sends both arms through the complete live-runner protocol and independently grades the output. These checks prove wiring and projection, not model benefit. The hint may add unnecessary reads if the summary already suffices. It does not handle automatic compaction that completes during an already running turn, short or missing source files, or outputs whose reread has side effects.
 
-## Authenticated protocol and decision rule
+## Historical authenticated protocol and decision rule
+
+The commands in this section record the original stock screen. Current compaction plans require admission and run the visible shape check and the exact hidden check in separate processes and scoring copies. The default public Docker runner contains fixtures for `medium-dev` and `resume-after-edit`. [Current evaluation protocol](evaluation.md#current-v3-grading-and-admission)
 
 `eval/compaction.json` contains two dev fixtures: reconcile a build target and reconcile a migration inventory. Phase one inspects a long report without changing it; phase two resumes from the persisted session after default/manual Pi summarization with a fixture-specific retention budget of zero. The immutable visible check verifies JSON shape; the separate grader verifies the exact result and edit scope. Only run metrics, not tool output, summaries, or transcripts, are exported. Metrics include summary request usage when Pi reports it. Both arms receive identical fixture-local settings; `--approve` is scoped to this generated fixture containing a single settings file. The CLI disables package discovery and uses no external extension for the stock arm.
 
@@ -23,7 +25,7 @@ Loopback regressions show that the hint is absent before compaction, absent from
 2. If at least two of three stock repeats on one task are exposed functional failures, the runner permits a matched dev comparison using `--compaction-baseline <stock.jsonl>` (omit `--stock-only`). A repeated failure in the exposed group justifies a comparison; it does not by itself prove causation. Advance only with at least two exposed paired functional wins, no regressions, no verification losses or candidate scope violations, and no more than 20% time/token overhead. The report calls out missing metrics and incomplete runs. There is no compaction holdout in this checkout; construct and register an independent one only if the dev gate passes.
 3. If stock passes or the candidate fails its gate, leave the extension unshipped. A raw context omission is not an improvement opportunity when native GPT recovery already handles the task.
 
-Example stock-only command, after login and authorization:
+Original stock-only command after login and authorization:
 
 ```bash
 docker compose -f eval/docker/compose.yml exec -T runner sh -ec '

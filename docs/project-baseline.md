@@ -9,9 +9,9 @@ This stage corrects an ordering mistake in the `0.1.0` pilot: `/reins-verify` wa
 - First live round: two tasks, three stock trials each, same exact model and reasoning setting, 150-second ceiling per run. An agent run may contain multiple provider requests. No transcript, shell arguments, or credentials are kept in the result.
 - Measurements: end-state grade, installed workspace scope, presence of a successful check marker, identical `read` arguments, tool errors, retries, compaction, duration, and provider-reported token fields. A failed exploratory test or repeated read can be legitimate; counters cannot independently establish waste or a root cause.
 
-## Run after interactive sign-in
+## Historical live command
 
-From the repository root with the local Docker profile prepared by `docs/evaluation.md`:
+The commands below record the original stock run. Current runs require a plan-bound admission receipt and a disposable runtime with the fixture inputs. The default public Docker runner provides only its packaged local Dev suites. [Current evaluation protocol](evaluation.md#current-v3-grading-and-admission)
 
 ```sh
 docker exec -it reins-pilot-runner-1 pi auth login openai --no-browser
@@ -22,7 +22,7 @@ docker compose -f eval/docker/compose.yml exec -T runner python3 eval/run.py \
   --output /tmp/reins-home/project-stock.jsonl --confirm-isolated-and-authorized
 ```
 
-Export only the metrics JSONL as documented in `evaluation.md`, then run `python3 eval/report.py .reins/project-stock.jsonl`. The stock-only reporter reports complete trials and per-task metrics; it cannot make a candidate comparison. Keep the disposable login for immediately following authorized trials to avoid repeated enrollment; log out and remove the environment at the end.
+Only the metrics JSONL was exported. This stock-only report contains complete trials and per-task metrics. The original aggregate can be read on this checkout with `python3 eval/report.py --legacy .reins/project-stock.jsonl`.
 
 ## Selection gate
 
@@ -47,11 +47,11 @@ The Reins task with one missing successful marker also produced one tool error i
 
 ## Expanded maintenance observation — 2026-12-11
 
-A fresh disposable login ran the [manual-compaction baseline](runtime-baseline.md), then the `project-long` suite with the same Pi version, GPT model and medium reasoning. The latter task spans four files in the same pinned repository: emit message-level usage coverage, aggregate it per arm with legacy compatibility, add tests, and update the documentation. The external grader checks both metrics layers, malformed and absent coverage, and that the submitted test file runs. The visible probe alone does not exercise all of those conditions.
+A fresh disposable login ran the [manual-compaction baseline](runtime-baseline.md), then the `project-long` suite with the same Pi version, GPT model and medium reasoning. The latter task spans four files in the same pinned repository: emit message-level usage coverage, aggregate it per arm with legacy compatibility, add tests, and update the documentation. The hidden grade checks both metrics layers, malformed and absent coverage, and that the submitted test file runs. The visible probe alone does not exercise all of those conditions.
 
 All **3/3** maintenance trials passed the independent grader and emitted a successful visible-check marker. Median elapsed time was **84.31 s** (80.89–92.36 s); Pi reported 298,955 aggregate tokens, 53 tool calls, one tool error, no identical read repeats, no retries, and no compactions. The error counter does not establish a diagnosis. This is a larger real-repository task than the earlier single-file exercises, not a multi-hour endurance test. No failure met the intervention gate in this round either.
 
-Reproduce with the command above, replacing `--suite project` with `--suite project-long`, setting `--seconds 240`, and using a new output path. The metrics are local at `.reins/project-long-stock.jsonl`. Only aggregate metrics were exported; the isolated profile was logged out and the runner and networks removed after the batch.
+That run used `--suite project-long`, `--seconds 240`, and a separate output path. The metrics are local at `.reins/project-long-stock.jsonl`. Only aggregate metrics were exported; the isolated profile was logged out and the runner and networks removed after the batch.
 
 ### Reproduce the follow-ups
 
@@ -62,6 +62,6 @@ For `--suite upstream --stock-only`, supply `--upstream-root` containing archive
 | `click.tar` | [pallets/click](https://github.com/pallets/click), `dd149eb3129d887a22202c3fafa5ceb0e0d7018d` | `src LICENSE.txt README.md` | `fdb65f4809719580436acb067410cec64433e5de` |
 | `packaging.tar` | [pypa/packaging](https://github.com/pypa/packaging), `46167dcdb1c8ae42c2dd72d3fdb91564be65a0db` | `src LICENSE LICENSE.APACHE LICENSE.BSD README.rst` | `0efe21aa398df645c259ee31e54a8a4400b1fc6b` |
 
-Archive SHA-256 pins are in `eval/upstream.json`. With the isolated runner active, put the two archives on its `/tmp` filesystem via `docker compose exec -T runner` and stdin; no host mounts or runner egress to GitHub are needed. Run three repetitions per upstream task with a per-run timeout of 180 seconds. For the recovery suite use `--suite recovery --stock-only --project-root /opt/reins-stock-snapshot --repeats 3 --seconds 150`; the timeout applies independently to each process. Session files are temporary, not exported.
+Archive SHA-256 pins are in `eval/upstream.json`. For current admission, put both archives and Git repositories named `click` and `packaging` in the host directory supplied via `--upstream-root`. Admission reads the pinned reference files from those repositories. The runtime needs only the archives. The historical upstream run used three repetitions per task with a timeout of 180 seconds. The historical recovery run used `--suite recovery --stock-only --project-root /opt/reins-stock-snapshot --repeats 3 --seconds 150`. Its timeout applied separately to each process, and session files were not exported.
 
 Local aggregates (ignored by Git): `.reins/project-stock.jsonl`, `.reins/upstream-stock.jsonl`, `.reins/recovery-stock.jsonl`. Each records its runner and fixture hashes. Public `v0.1.0` was not changed.

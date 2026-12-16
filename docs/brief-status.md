@@ -1,6 +1,6 @@
 # Master brief: evidence and remaining decisions
 
-The public package is an experimental release, not a demonstrated adaptive improvement. This table records what was delivered and what remains unverified. The original master brief is kept out of the distributed package.
+The public package is an experimental release, not a demonstrated adaptive improvement. This table records what was delivered and what remained unverified at the master brief closeout. The later stock CLI comparison and current admission rules are recorded separately. [Stock CLI comparison](pi-vs-codex-v3-comparison.md) and [current evaluation protocol](evaluation.md#current-v3-grading-and-admission). The original master brief is kept out of the distributed package.
 
 | Brief area | Evidence | Remaining work |
 |---|---|---|

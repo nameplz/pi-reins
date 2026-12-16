@@ -35,6 +35,8 @@ Input that does not start with `/reins-verify` reaches the model unchanged. The 
 
 ## Results
 
+These figures come from earlier runs, before the current v3 local grader and admission fixes. The recorded results have not been rescored.
+
 ### Changes to Pi
 
 | Change | Result | Decision |
@@ -63,7 +65,7 @@ Costs are token counts multiplied by API list prices. They do not measure ChatGP
 
 ## Develop
 
-The evaluation code needs Python 3.10 or later on macOS or Linux, and has no Python dependencies to install. The `test:*` scripts need Pi 1.9.1. Set `PI_BIN` if it is not the `pi` on your `PATH`.
+The local evaluation code needs Python 3.10 or later on macOS or Linux and uses the standard library. The Docker grader image installs its own pinned dependencies. The `test:*` scripts need Pi 1.9.1. Set `PI_BIN` if it is not the `pi` on your `PATH`.
 
 | Command | What it does |
 |---|---|
@@ -78,6 +80,8 @@ None of these commands needs a subscription.
 To summarize a results file, run `python3 eval/report.py <results.jsonl> --attempts <attempts.jsonl>`. Add `--legacy` for files recorded before v3.
 
 Live runs use your model subscription and let the model run shell commands. Run them only in a disposable, isolated environment. The [evaluation protocol](docs/evaluation.md) gives the commands for planning, running, and grading a live comparison in Docker.
+
+The local v3 grader runs the visible check and hidden grade in separate Python processes and scoring copies. Submission and scope failures are preserved by `--resume`. Grader faults have a separate status. Current admission verifies local Dev references and blocks new SWE-bench and Terminal-Bench plans until their references can be verified. A receipt records whether the upstream fixtures were available.
 
 ## Documentation
 

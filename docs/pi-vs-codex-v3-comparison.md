@@ -2,7 +2,9 @@
 
 Head-to-head paired A/B comparison on `pi-reins` (`main`, commit `6bc9407`, plus offline `dask==2023.5.0` grader re-grade with 0 additional model calls) comparing **stock Pi 1.9.1** (`stock`) against **stock Codex CLI 0.174.0** (`codex`) under identical model (`openai/gpt-6.2-sol`, `medium` reasoning), plan-bound Dev-only admission gates (`admitted: true`, `holdout_touched: false`, `live_model_calls: 0`), isolated non-root public Docker runner (`pi-reins-runner:v3` + Squid egress allowlist), per-slot SHA-256 export with fsynced receipts (`eval/export_submission.py`), and credential-free network-disabled independent grading (`pi-reins-grader:v3`, `--network none`).
 
-All figures below are reported directly from `eval/report.py --attempts <ledger> --pricing eval/pricing.json` (`pricing.json` v`2026.12.1`, `Decimal` arithmetic: Input `$2.00/1M`, Cache Read `$0.10/1M`, Output `$10.00/1M`).
+These are historical v3 results from before the local grader and admission fixes. The recorded scores and costs have not been rescored. The SWE-bench admission receipt in this record applies to the earlier checkout. [Current evaluation protocol](evaluation.md#current-v3-grading-and-admission)
+
+All figures below were reported directly from `eval/report.py --attempts <ledger> --pricing eval/pricing.json` (`pricing.json` v`2026.12.1`, `Decimal` arithmetic: Input `$2.00/1M`, Cache Read `$0.10/1M`, Output `$10.00/1M`).
 
 ---
 
@@ -113,7 +115,7 @@ Original pre-`dask` artifacts (`swebench.graded.jsonl`, `swebench.report.{json,m
 | **3-Track Total** | **Pi** | **562** | **44** | **43** | **0** | **1** | **1** | **7.83%** | **18** | **0 / 0.0%\*** |
 | **3-Track Total** | **Codex** | **564** | **77** | **77** | **0** | **0** | **0** | **13.65%** | **18** | **13/18 (17 passes)** |
 
-\* **v3 `verified_passes` Telemetry Note**: Both Pi and Codex executed visible `check.py` / verification runs on `18/18` local-track trials (`visible_check_runs`: 8 on `medium-dev`, 10 on `resume-after-edit`). Under v3's strict `self_check.visible.verified_passes` contract, a pass is only counted as verified when the tool event carries an explicit structured `exit_code == 0`; Pi 1.9.1's JSONL `toolResult` for `bash` omits a structured `exitCode` field on success (so all 18 Pi check runs are classified as unverified despite 18/18 actual offline passes), whereas Codex's `command_execution` events include `exit_code: 0`.
+\* **v3 `verified_passes` Telemetry Note**: Both Pi and Codex executed visible `check.py` / verification runs on `18/18` local-track trials (`visible_check_runs`: 8 on `medium-dev`, 10 on `resume-after-edit`). In the recorded comparison, the `self_check.visible.verified_passes` calculation required an explicit structured `exit_code == 0`; Pi 1.9.1's JSONL `toolResult` for `bash` omits a structured `exitCode` field on success (so all 18 Pi check runs are classified as unverified despite 18/18 actual offline passes), whereas Codex's `command_execution` events include `exit_code: 0`.
 
 ---
 

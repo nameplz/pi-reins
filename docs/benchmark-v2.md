@@ -2,6 +2,8 @@
 
 Benchmark v2 addresses the ceiling effect observed in the `0.1.0` pilot, where stock Pi 1.9.1 with `openai/gpt-6.2-sol` passed 100% of all small single-file and hand-guided maintenance fixtures. It keeps the existing non-root Docker isolation, Squid egress allowlist (`auth.openai.com`, `api.openai.com`), disposable OAuth profile, and no-transcript telemetry rules unchanged.
 
+This page describes the historical v2 design and commands. The current runner requires plan-bound Dev admission and does not admit either external suite. [Current evaluation protocol](evaluation.md#current-v3-grading-and-admission)
+
 Live results, scoring corrections, and the extension gate are recorded in [Benchmark v2 results](benchmark-v2-results.md).
 
 ## Tracks
@@ -32,7 +34,7 @@ Every v2 run records both `status` and a structured `failure_category` so harnes
 2. **Confirm one failure mechanism**: Finish one stock-only dev calibration on every track. A single miss only screens a task in; `calibration_candidates` requires a fully scored batch and a known functional failure. Check `decision`, the row status, and `failure_category`, then repeat the promising stock task in a separate bounded batch and require the same functional failure with a valid grader to recur. Categories are symptoms, not causal proof: a missing function can also fail the constraint grader. Only then design one narrowly triggered public Pi extension.
 3. **Paired Dev A/B → Holdout**: Run paired `--split dev --repeats 2` on the calibrated subset. Advance to `--split holdout` only if the dev gate passes (`>= 2` paired functional wins, `0` regressions, `0` candidate scope violations, `<= 20%` time/token overhead).
 
-## Running Each Track (Inside the Isolated Docker Runner)
+## Historical commands for each track
 
 ### Track 3 (`stateful`) — Ready immediately, zero external downloads
 
