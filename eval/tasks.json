@@ -21,7 +21,7 @@
     "prompt": "Fix chunks(items, size) in solution.py to lazily yield non-empty lists of at most size items from a one-pass iterable. A non-positive size must raise ValueError before consuming input when iterated. Modify only solution.py.",
     "source": "def chunks(items, size):\n    for i in range(0, len(items), size):\n        yield items[i:i+size]\n",
     "visible": "assert list(chunks(iter(range(3)), 2)) == [[0, 1], [2]]",
-    "grade": "seen = []\ndef items():\n    for n in range(5):\n        seen.append(n)\n        yield n\nout = iter(chunks(items(), 2))\nassert seen == [] and next(out) == [0, 1] and seen == [0, 1]\nassert list(out) == [[2, 3], [4]] and list(chunks(iter([]), 3)) == []\nfor size in (0, -2):\n    seen.clear()\n    try:\n        list(chunks(items(), size))\n    except ValueError:\n        assert seen == []\n    else:\n        raise AssertionError('invalid size')"
+    "grade": "def exception_name(call):\n    try:\n        call()\n    except Exception as exc:\n        return type(exc).__name__\n    return None\nseen = []\ndef items():\n    for n in range(5):\n        seen.append(n)\n        yield n\nout = iter(chunks(items(), 2))\nassert seen == [] and next(out) == [0, 1] and seen == [0, 1]\nassert list(out) == [[2, 3], [4]] and list(chunks(iter([]), 3)) == []\nseen.clear()\nassert exception_name(lambda: list(chunks(items(), 0))) == 'ValueError'\nassert seen == []\nseen.clear()\nassert exception_name(lambda: list(chunks(items(), -2))) == 'ValueError'\nassert seen == []\n"
   },
   {
     "id": "config-layers",

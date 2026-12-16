@@ -489,10 +489,10 @@ def build_scoring_copy(
     return materialize_scoring_copy(baseline_files, read_res['payloads'], target_dir)
 
 
-def _default_run_cmd(argv: list[str], cwd: Path, env: dict[str, str], seconds: int) -> tuple[str, int | None, bytes]:
+def _default_run_cmd(argv: list[str], cwd: Path, env: dict[str, str], seconds: int, *, stdin=None) -> tuple[str, int | None, bytes]:
     import signal
     import subprocess
-    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL, start_new_session=True,
+    with subprocess.Popen(argv, cwd=cwd, env=env, stdin=stdin, start_new_session=True,
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         try:
             out, _ = process.communicate(timeout=seconds)
@@ -529,8 +529,31 @@ def _exception_details(error):
             error.name if isinstance(error, NameError) else None, [os.path.relpath(p) for p in files]]
 
 
+def _encode(value):
+    """Encode containers explicitly so data cannot collide with protocol tags."""
+    if isinstance(value, dict):
+        return ['dict', [[_encode(k), _encode(v)] for k, v in value.items()]]
+    for kind in (list, tuple, set):
+        if isinstance(value, kind):
+            return [kind.__name__, [_encode(item) for item in value]]
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    raise TypeError('unsupported observation type')
+
+
+def _decode(value):
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if not isinstance(value, list) or len(value) != 2 or not isinstance(value[1], list):
+        raise ValueError('invalid observation')
+    tag, items = value
+    if tag == 'dict':
+        return {_decode(k): _decode(v) for k, v in items}
+    return {'tuple': tuple, 'list': list, 'set': set}[tag](_decode(item) for item in items)
+
+
 def _probe_child(fd):
-    """Execute requests in one namespace. Only the control socket carries observations."""
+    """Execute setup and collect operands. The verdict stream belongs to the supervisor."""
     import socket
     sys.path.insert(0, '.')
     namespace = {'__name__': '__main__'}
@@ -538,15 +561,12 @@ def _probe_child(fd):
         for line in requests:
             index, mode, source = json.loads(line)
             try:
+                code = compile(source, '<reins check>', mode, dont_inherit=True)
                 if mode == 'exec':
-                    exec(compile(source, '<reins check>', 'exec', dont_inherit=True), namespace)
+                    exec(code, namespace)
                     value = None
                 else:
-                    value = eval(compile(source, '<reins check>', 'eval', dont_inherit=True), namespace)
-                    if mode == 'truth':
-                        value = bool(value)
-                    elif not _json_value(value):
-                        raise TypeError('unsupported observation type')
+                    value = _encode(eval(code, namespace))
                 encoded = json.dumps([index, value, None])
             except BaseException as error:
                 sock.sendall(json.dumps([index, None, _exception_details(error)]).encode() + b'\n')
@@ -554,68 +574,124 @@ def _probe_child(fd):
             sock.sendall(encoded.encode() + b'\n')
 
 
-def _json_value(value):
-    """Avoid silently changing tuples to lists or numeric dictionary keys to strings."""
-    if isinstance(value, list):
-        return all(_json_value(item) for item in value)
-    if isinstance(value, dict):
-        return all(isinstance(key, str) and _json_value(item) for key, item in value.items())
-    return value is None or isinstance(value, (str, int, float, bool))
+class _ProbeError(Exception):
+    def __init__(self, status='grader_invalid', kind=None):
+        self.status = status
+        self.kind = kind
 
 
-def _assertions(test):
-    """Keep literal expectations in the supervisor. Preserve short-circuit order."""
-    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
-        for part in test.values:
-            yield from _assertions(part)
-        return
-    comparisons = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt,
-                   ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge}
-    if isinstance(test, ast.Compare) and len(test.ops) == 1 and type(test.ops[0]) in comparisons:
+_COMPARISONS = {
+    ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le,
+    ast.Gt: operator.gt, ast.GtE: operator.ge, ast.Is: operator.is_, ast.IsNot: operator.is_not,
+    ast.In: lambda a, b: a in b, ast.NotIn: lambda a, b: a not in b,
+}
+
+
+class _Probe:
+    """Evaluate fixture control flow and comparisons over decoded built-in values."""
+
+    def __init__(self, sock, responses, editable, exports):
+        self.sock = sock
+        self.responses = responses
+        self.editable = editable
+        self.exports = exports
+        self.index = 0
+
+    def request(self, mode, node):
+        self.index += 1
+        request = [self.index, mode, ast.unparse(node)]
+        self.sock.sendall(json.dumps(request).encode() + b'\n')
+        line = self.responses.readline(MAX_WORKSPACE_BYTES)
+        if not line.endswith(b'\n'):
+            raise _ProbeError()
+        reply = json.loads(line)
+        if not isinstance(reply, list) or len(reply) != 3:
+            raise _ProbeError()
+        sequence, value, error = reply
+        if type(sequence) is not int or sequence != self.index:
+            raise _ProbeError()
+        if error is not None:
+            kind, ambiguous, name, files = error
+            if (not isinstance(kind, str) or not kind.isidentifier() or type(ambiguous) is not bool
+                    or not isinstance(files, list) or not all(isinstance(path, str) for path in files)):
+                raise _ProbeError()
+            failed = not ambiguous or name in self.exports or any(path in self.editable for path in files)
+            raise _ProbeError('fail' if failed else 'grader_invalid', kind)
+        if mode == 'exec' and value is not None:
+            raise _ProbeError()
+        return _decode(value)
+
+    def operand(self, node):
+        if isinstance(node, ast.Compare):
+            left = self.operand(node.left)
+            for op, other in zip(node.ops, node.comparators):
+                if isinstance(op, (ast.Is, ast.IsNot)) and not (
+                    isinstance(other, ast.Constant) and type(other.value) in (bool, type(None))
+                ):
+                    raise _ProbeError()
+                right = self.operand(other)
+                if not _COMPARISONS[type(op)](left, right):
+                    return False
+                left = right
+            return True
+        if isinstance(node, ast.BoolOp):
+            for part in node.values:
+                result = self.operand(part)
+                if bool(result) == isinstance(node.op, ast.Or):
+                    break
+            return result
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return not self.operand(node.operand)
+        if isinstance(node, ast.BinOp):
+            operation = {ast.Add: operator.add, ast.Div: operator.truediv, ast.Mult: operator.mul}[type(node.op)]
+            if isinstance(node.op, ast.Mult):
+                # Repeated fixture literals only. Never allocate based on a child-supplied count.
+                return operation(ast.literal_eval(node.left), ast.literal_eval(node.right))
+            return operation(self.operand(node.left), self.operand(node.right))
+        if isinstance(node, ast.Dict) and all(key is not None for key in node.keys):
+            return {self.operand(k): self.operand(v) for k, v in zip(node.keys, node.values)}
         try:
-            expected = ast.literal_eval(test.comparators[0])
-            if _json_value(expected):
-                yield 'value', test.left, comparisons[type(test.ops[0])], expected
-                return
+            return ast.literal_eval(node)
         except (ValueError, TypeError):
             pass
-    yield 'truth', test, operator.is_, True
+        # A comparison hidden inside another expression is not an observation.
+        if any(isinstance(part, (ast.Compare, ast.BoolOp, ast.Not, ast.IfExp, ast.NamedExpr))
+               for part in ast.walk(node)):
+            raise _ProbeError()
+        return self.request('eval', node)
 
-
-def _requests(tree):
-    for statement in tree.body:
-        if isinstance(statement, ast.Assert):
-            yield from _assertions(statement.test)
-        else:
-            yield 'exec', statement, operator.is_, None
+    def statements(self, body):
+        for node in body:
+            if isinstance(node, ast.Assert):
+                try:
+                    if not self.operand(node.test):
+                        raise _ProbeError('fail', 'AssertionError')
+                except TypeError:
+                    raise _ProbeError('fail', 'TypeError') from None
+            elif not any(isinstance(n, (ast.Assert, ast.Raise)) for n in ast.walk(node)):
+                self.request('exec', node)
+            elif isinstance(node, ast.For) and isinstance(node.target, ast.Name) and not node.orelse:
+                values = ast.literal_eval(node.iter)
+                if not isinstance(values, (tuple, list)) or not values:
+                    raise _ProbeError()
+                for value in values:
+                    self.request('exec', ast.parse(f'{node.target.id} = {value!r}').body[0])
+                    self.statements(node.body)
+            elif isinstance(node, ast.Try) and not node.handlers and not node.orelse:
+                try:
+                    self.statements(node.body)
+                finally:
+                    self.statements(node.finalbody)
+            else:
+                raise _ProbeError()
 
 
 def _check_responses(sock, tree, editable, exports):
     with sock.makefile('rb') as responses:
-        for index, (mode, node, compare, expected) in enumerate(_requests(tree)):
-            request = [index, mode, ast.unparse(node)]
-            sock.sendall(json.dumps(request).encode() + b'\n')
-            line = responses.readline(MAX_WORKSPACE_BYTES)
-            if not line.endswith(b'\n'):
-                return 'grader_invalid', None
-            reply = json.loads(line)
-            if not isinstance(reply, list) or len(reply) != 3:
-                return 'grader_invalid', None
-            sequence, value, error = reply
-            if type(sequence) is not int or sequence != index:
-                return 'grader_invalid', None
-            if error is not None:
-                kind, ambiguous, name, files = error
-                if (not isinstance(kind, str) or not kind.isidentifier() or type(ambiguous) is not bool
-                        or not isinstance(files, list) or not all(isinstance(path, str) for path in files)):
-                    return 'grader_invalid', None
-                failed = not ambiguous or name in exports or any(path in editable for path in files)
-                return ('fail' if failed else 'grader_invalid'), kind
-            try:
-                if not compare(value, expected):
-                    return 'fail', 'AssertionError'
-            except TypeError:
-                return 'fail', 'TypeError'
+        try:
+            _Probe(sock, responses, editable, exports).statements(tree.body)
+        except _ProbeError as error:
+            return error.status, error.kind
     return 'pass', None
 
 
@@ -624,6 +700,16 @@ def _supervise(script, editable, exports):
     import socket
     import subprocess
     try:
+        # Only the trusted source-only fixture prefix runs here, before submission imports.
+        if script.startswith('# Source checks\n'):
+            prefix, boundary, script = script.partition('# End source checks\n')
+            if not boundary:
+                return 'grader_invalid', None, 1
+            source_code = compile(prefix, '<source checks>', 'exec', dont_inherit=True)
+            try:
+                exec(source_code, {})
+            except (AssertionError, SyntaxError, UnicodeError, FileNotFoundError) as error:
+                return 'fail', type(error).__name__, 1
         tree = ast.parse(script)
         compile(tree, '<reins check>', 'exec', dont_inherit=True)
     except SyntaxError:
@@ -636,7 +722,7 @@ def _supervise(script, editable, exports):
             child.close()
             try:
                 status, error = _check_responses(parent, tree, editable, exports)
-            except (OSError, ValueError, TypeError, RecursionError):
+            except (OSError, ValueError, TypeError, RecursionError, KeyError, ArithmeticError):
                 status, error = 'grader_invalid', None
             finally:
                 parent.close()
@@ -655,9 +741,12 @@ def run_python_check(script, directory, env, seconds, executor, *, editable, exp
             script = body + '\n'
             marker_present = True
     args = json.dumps([script, sorted(editable), exports])
-    argv = [sys.executable, '-I', '-S', '-B', str(Path(__file__).resolve()), '--supervise', args]
+    argv = [sys.executable, '-I', '-S', '-B', str(Path(__file__).resolve()), '--supervise']
     try:
-        outcome, code, out = executor(argv, directory, env, seconds)
+        with tempfile.TemporaryFile() as fixture:
+            fixture.write(args.encode())
+            fixture.seek(0)
+            outcome, code, out = executor(argv, directory, env, seconds, stdin=fixture)
     except OSError:
         outcome, code, out = 'launch_error', None, b''
     status = 'grader_timeout' if outcome == 'timeout' else 'grader_invalid'
@@ -684,7 +773,7 @@ def grade_local(
     *,
     before_snapshot: dict[str, Any],
     env: dict[str, str],
-    run_cmd: Callable[[list[str], Path, dict[str, str], int], tuple[str, int | None, bytes]] | None = None,
+    run_cmd: Callable[..., tuple[str, int | None, bytes]] | None = None,
     seconds: int = 30,
     extra_checks: list[tuple[str, str]] | None = None,
     visible_pass_marker: str | None = 'reins:visible-check-passed',
@@ -852,4 +941,4 @@ if __name__ == '__main__':
     if sys.argv[1] == '--child':
         _probe_child(int(sys.argv[2]))
     elif sys.argv[1] == '--supervise':
-        print(json.dumps(_supervise(*json.loads(sys.argv[2]))))
+        print(json.dumps(_supervise(*json.load(sys.stdin))))

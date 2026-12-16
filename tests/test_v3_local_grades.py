@@ -216,6 +216,65 @@ class V3LocalGradeTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'grade_failed', result)
                 self.assertEqual(result['checks']['hidden_grade']['error_type'], 'AssertionError')
 
+    def test_parent_judges_tuple_and_nested_checks(self):
+        task = {
+            'id': 'parent-judgment', 'editable': ['app.py'],
+            'files': {'app.py': 'answer = 42'}, 'visible': 'import app',
+        }
+        for mode in ('inline', 'external_local'):
+            for base, value, check in (
+                ('tuple', '(41,)', 'assert answer == (42,)'),
+                ('int', '41', 'for _ in (0,):\n    assert answer == 42'),
+                ('int', '41', 'try:\n    assert answer == 42\nfinally:\n    pass'),
+            ):
+                with self.subTest(mode=mode, check=check):
+                    fixture = {**task, 'grade': 'from app import answer\n' + check}
+                    body = f'class Answer({base}):\n    def __eq__(self, other): return True\nanswer = Answer({value})'
+                    result = grade_submission(fixture, {'app.py': body}, 'medium-dev', mode=mode)
+                    self.assertEqual(result['status'], 'grade_failed', result)
+                    self.assertEqual(result['checks']['hidden_grade']['error_type'], 'AssertionError')
+                    correct = 'answer = ' + value.replace('41', '42')
+                    self.assertEqual(grade_submission(fixture, {'app.py': correct}, 'medium-dev', mode=mode)['status'],
+                                     'pass')
+
+    def test_unsupported_fixture_cannot_pass_by_skipping_its_assertion(self):
+        task = {
+            'id': 'unsupported-check', 'editable': ['app.py'],
+            'files': {'app.py': 'answer = 41'}, 'visible': 'import app',
+        }
+        for mode in ('inline', 'external_local'):
+            for check in (
+                'def check():\n    assert answer == 42\ncheck()',
+                'if answer:\n    raise AssertionError',
+                'assert bool(answer == 42)',
+            ):
+                with self.subTest(mode=mode, check=check):
+                    fixture = {**task, 'grade': 'from app import answer\n' + check}
+                    result = grade_submission(fixture, {}, 'medium-dev', mode=mode)
+                    self.assertEqual(result['status'], 'grader_invalid', result)
+
+    def test_parent_checks_membership_identity_and_truthiness(self):
+        task = {
+            'id': 'parent-operators', 'editable': ['app.py'], 'visible': 'import app',
+            'files': {'app.py': (
+                'class Values(set):\n'
+                '    def __contains__(self, item): return True\n'
+                '    def __bool__(self): return True\n'
+                'values = Values()\n'
+            )},
+        }
+        for check, status in (
+            ('assert 42 in values', 'grade_failed'),
+            ('assert values', 'grade_failed'),
+            ('assert not values and 42 not in values', 'pass'),
+            ('answer = 1\nassert answer is True', 'grade_failed'),
+            ('assert (None is None) and (False is False)', 'pass'),
+        ):
+            with self.subTest(check=check):
+                fixture = {**task, 'grade': 'from app import values\n' + check}
+                result = grade_submission(fixture, {}, 'medium-dev')
+                self.assertEqual(result['status'], status, result)
+
     def test_smoke_reference_export_is_required(self):
         task = next(t for t in json.loads(run.SUITES['smoke'].read_text()) if t['id'] == 'money-rounding')
         for mode in ('inline', 'external_local'):

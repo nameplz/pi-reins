@@ -89,6 +89,7 @@ def task_fixture(spec):
 
 
 def _run_python_check(work, script, env, runtime, *, seconds=10):
+    """Legacy test helper. V3 grading uses workspace.run_python_check."""
     marker = secrets.token_hex(16)
     code_str = 'import sys\nsys.path.insert(0, ".")\n' + script + f'\nprint({marker!r})\n'
     outcome, exit_code, output = runtime.command([sys.executable, '-I', '-S', '-B', '-c', code_str], work, env, seconds)

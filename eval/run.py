@@ -498,6 +498,7 @@ def within_scope(work, files, editable):
 
 
 def grade(work, task, snapshot, env):
+    """Legacy test helper. V3 grading uses workspace.run_python_check."""
     files, editable = snapshot
     if not within_scope(work, files, editable):
         return 'scope_violation'
