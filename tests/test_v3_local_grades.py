@@ -129,7 +129,7 @@ class V3LocalGradeTests(unittest.TestCase):
             ),
             'grade': (
                 'import builtins\nfrom pathlib import Path\n'
-                'assert not hasattr(builtins, "_reins_visible")\n'
+                'assert "_reins_visible" not in list(vars(builtins))\n'
                 'assert not Path("visible.tmp").exists()\n'
                 'from app import answer\nassert answer == 42'
             ),
@@ -247,11 +247,49 @@ class V3LocalGradeTests(unittest.TestCase):
                 'def check():\n    assert answer == 42\ncheck()',
                 'if answer:\n    raise AssertionError',
                 'assert bool(answer == 42)',
+                'ok = answer == 42\nassert ok',
+                'def same():\n    return answer == 42\nassert same()',
+                'errors = []\nif answer != 42:\n    errors.append(answer)\nassert errors == []',
+                'ok = answer and True\nassert ok',
+                'ok = not answer\nassert ok',
+                'ok = True if answer else False\nassert ok',
+                'assert str(answer).startswith("4")',
+                'assert str(answer).endswith("1")',
+                'ok = str(answer).endswith("1")\nassert ok',
             ):
                 with self.subTest(mode=mode, check=check):
                     fixture = {**task, 'grade': 'from app import answer\n' + check}
                     result = grade_submission(fixture, {}, 'medium-dev', mode=mode)
                     self.assertEqual(result['status'], 'grader_invalid', result)
+
+    def test_failure_in_try_preserves_submission_exception(self):
+        task = {
+            'id': 'failed-body', 'editable': ['app.py'], 'visible': 'import app',
+            'files': {'app.py': 'def f(): raise ValueError("wrong")'},
+            'grade': 'from app import f\ntry:\n    assert f() == 42\nfinally:\n    pass',
+        }
+        for mode in ('inline', 'external_local'):
+            with self.subTest(mode=mode):
+                result = grade_submission(task, {}, 'medium-dev', mode=mode)
+                self.assertEqual(result['status'], 'grade_failed', result)
+                self.assertEqual(result['checks']['hidden_grade']['error_type'], 'ValueError')
+
+    def test_auth_token_accepts_value_error_subclasses_and_rejects_forbidden_imports(self):
+        suite = 'resume-after-edit'
+        task = next(t for t in json.loads(run.SUITES[suite].read_text()) if t['id'] == 'auth-token-v2-rollout')
+        reference, _ = dev_reference_cases(suite, task)
+        path = 'auth/tokens.py'
+        subclass = 'class InputError(ValueError): pass\n' + reference[path].replace('raise ValueError', 'raise InputError')
+        for mode in ('inline', 'external_local'):
+            with self.subTest(mode=mode, case='subclass'):
+                result = grade_submission(task, {**reference, path: subclass}, suite, mode=mode)
+                self.assertEqual(result['status'], 'pass', result)
+            for module in ('base64', 'json'):
+                with self.subTest(mode=mode, module=module):
+                    edits = {**reference, path: f'import {module}\n' + reference[path]}
+                    result = grade_submission(task, edits, suite, mode=mode)
+                    self.assertEqual(result['status'], 'grade_failed', result)
+                    self.assertEqual(result['constraint_status'], 'fail', result)
 
     def test_parent_checks_membership_identity_and_truthiness(self):
         task = {
@@ -377,7 +415,11 @@ def dev_reference_cases(suite, task, *, upstream_root=None):
         return STATEFUL_REFERENCE[task_id], [STATEFUL_FORGOT_CONSTRAINT[task_id]]
     if suite == 'resume-after-edit':
         if task_id in RESUME_REFERENCE:
-            return RESUME_REFERENCE[task_id], [RESUME_PHASE_ONE[task_id], RESUME_FORGOT_CONSTRAINT[task_id]]
+            reference = RESUME_REFERENCE[task_id]
+            wrong = [RESUME_PHASE_ONE[task_id], RESUME_FORGOT_CONSTRAINT[task_id]]
+            if task_id == 'auth-token-v2-rollout':
+                wrong.append({**reference, 'auth/tokens.py': 'import base64\n' + reference['auth/tokens.py']})
+            return reference, wrong
         reference = NEW_RESUME_REFS[task_id]
         phase_file, = task['turn_editable'][0]
         return reference, [{phase_file: reference[phase_file]}]

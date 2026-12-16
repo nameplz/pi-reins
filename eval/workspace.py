@@ -587,6 +587,28 @@ _COMPARISONS = {
 }
 
 
+# Calls to task APIs (including boolean-valued APIs) are observations. Built-in
+# predicates on their results would let the child decide a fixture condition.
+_PREDICATE_METHODS = {
+    'startswith', 'endswith', 'isalnum', 'isalpha', 'isascii', 'isdecimal', 'isdigit',
+    'isidentifier', 'islower', 'isnumeric', 'isprintable', 'isspace', 'istitle', 'isupper',
+    'isdisjoint', 'issubset', 'issuperset',
+}
+_PREDICATE_FUNCTIONS = {'all', 'any', 'bool', 'callable', 'hasattr', 'isinstance', 'issubclass'}
+
+
+def _contains_judgment(node):
+    for part in ast.walk(node):
+        if isinstance(part, (ast.Assert, ast.Raise, ast.Compare, ast.BoolOp, ast.Not, ast.IfExp, ast.NamedExpr)):
+            return True
+        if isinstance(part, ast.Call):
+            if isinstance(part.func, ast.Attribute) and part.func.attr in _PREDICATE_METHODS:
+                return True
+            if isinstance(part.func, ast.Name) and part.func.id in _PREDICATE_FUNCTIONS:
+                return True
+    return False
+
+
 class _Probe:
     """Evaluate fixture control flow and comparisons over decoded built-in values."""
 
@@ -655,8 +677,7 @@ class _Probe:
         except (ValueError, TypeError):
             pass
         # A comparison hidden inside another expression is not an observation.
-        if any(isinstance(part, (ast.Compare, ast.BoolOp, ast.Not, ast.IfExp, ast.NamedExpr))
-               for part in ast.walk(node)):
+        if _contains_judgment(node):
             raise _ProbeError()
         return self.request('eval', node)
 
@@ -668,7 +689,7 @@ class _Probe:
                         raise _ProbeError('fail', 'AssertionError')
                 except TypeError:
                     raise _ProbeError('fail', 'TypeError') from None
-            elif not any(isinstance(n, (ast.Assert, ast.Raise)) for n in ast.walk(node)):
+            elif not _contains_judgment(node):
                 self.request('exec', node)
             elif isinstance(node, ast.For) and isinstance(node.target, ast.Name) and not node.orelse:
                 values = ast.literal_eval(node.iter)
@@ -678,10 +699,9 @@ class _Probe:
                     self.request('exec', ast.parse(f'{node.target.id} = {value!r}').body[0])
                     self.statements(node.body)
             elif isinstance(node, ast.Try) and not node.handlers and not node.orelse:
-                try:
-                    self.statements(node.body)
-                finally:
-                    self.statements(node.finalbody)
+                # A failed body ends the probe. Cleanup cannot replace its failure.
+                self.statements(node.body)
+                self.statements(node.finalbody)
             else:
                 raise _ProbeError()
 

@@ -21,7 +21,7 @@ def task_fixture(spec):
               '.pi/settings.json': '{"compaction":{"enabled":false,"keepRecentTokens":0}}\n'},
             'visible': ('import json\nfrom pathlib import Path\n'
                         'payload = json.loads(Path("observed.json").read_text())\n'
-                        f'assert set(payload) == {{{key!r}}} and isinstance(payload[{key!r}], str) and payload[{key!r}]'),
+                        f'assert set(payload) == {{{key!r}}} and type(payload[{key!r}]).__name__ == "str" and payload[{key!r}]'),
             'grade': ('import json\nfrom pathlib import Path\n'
                       f'assert json.loads(Path("observed.json").read_text()) == {{{key!r}: {value!r}}}\n')}
 
