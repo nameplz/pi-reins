@@ -510,6 +510,8 @@ def _reins_check():
     import sys
 
     sys.path.insert(0, ".")
+    # Keep the verdict on the original output stream if a submission redirects sys.stdout.
+    report = os.fdopen(os.dup(1), "w")
     editable = {sorted(editable)!r}
     try:
         exec(compile({script!r}, "<reins check>", "exec"), globals())
@@ -535,9 +537,9 @@ def _reins_check():
         failed = failed or (isinstance(error, NameError) and error.name in {exports!r})
         failed = failed or any(os.path.relpath(path) in editable for path in files)
         verdict = "fail" if failed else "invalid"
-        print("\\n" + {marker!r}, verdict, type(error).__name__, flush=True)
+        print("\\n" + {marker!r}, verdict, type(error).__name__, file=report, flush=True)
         sys.exit(1)
-    print("\\n" + {marker!r}, "pass", flush=True)
+    print("\\n" + {marker!r}, "pass", file=report, flush=True)
 
 _reins_check()
 """
@@ -552,8 +554,8 @@ _reins_check()
     status = 'grader_timeout' if outcome == 'timeout' else 'grader_invalid'
     if outcome == 'exited' and len(records) == 1:
         record = records[0]
-        if code == 0 and record == [marker, 'pass'] and (required_marker is None or required_marker in lines):
-            status = 'pass'
+        if code == 0 and record == [marker, 'pass']:
+            status = 'pass' if required_marker is None or required_marker in lines else 'fail'
         elif code == 1 and len(record) == 3 and record[1] in ('fail', 'invalid'):
             error_type = record[2]
             if record[1] == 'fail':

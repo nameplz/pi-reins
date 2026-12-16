@@ -151,9 +151,16 @@ class V3LocalGradeTests(unittest.TestCase):
                         self.assertEqual(result['status'], 'grader_invalid', result)
                         self.assertEqual(result['functional_status'], 'grader_error')
                         self.assertEqual(result['checks']['hidden_grade']['error_type'], error)
-                for script in ('answer = 41', 'answer = undefined', 'answer ='):
-                    result = grade_submission(task, {'app.py': script}, 'medium-dev', mode=mode)
-                    self.assertEqual(result['status'], 'grade_failed', result)
+                for script in (
+                    'answer = 41',
+                    'answer = undefined',
+                    'answer =',
+                    'import io, sys\nsys.stdout = io.StringIO()\nraise ValueError',
+                    'print(end="partial")\nanswer = 42',
+                ):
+                    with self.subTest(submission=script):
+                        result = grade_submission(task, {'app.py': script}, 'medium-dev', mode=mode)
+                        self.assertEqual((result['status'], result['functional_status']), ('grade_failed', 'fail'), result)
 
     def test_smoke_reference_export_is_required(self):
         task = next(t for t in json.loads(run.SUITES['smoke'].read_text()) if t['id'] == 'money-rounding')
